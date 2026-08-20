@@ -359,6 +359,28 @@ Flushed to JSON per view: `exit_codes.json` (overall) and
 (failure rate, top exit codes with descriptions). Request detail pages
 show the full exit code distribution with descriptions for that workflow.
 
+**Window filter:** `/<view>/exitcode/<code>` and `/<view>/completed`
+accept `?hours=N`, which restricts the workflow/site/user breakdown
+tables to that window. Only the windows the collector pre-aggregates
+are available (`EXIT_CODE_WINDOWS`: 1h, 24h, 7d); any other `N` snaps
+up to the smallest window covering it, and the page labels the window
+it actually used. The Window table's rows link to these views.
+
+`7d` is served by each detail file's flat top-level aggregate — bucket
+retention *is* 7d, so they are the same set. Only 1h and 24h get their
+own `window_detail` block; emitting a 7d block too would double every
+file for no new information.
+
+The 1h + 24h blocks measured ~+26% on `_exitcodes/` (5.4 MB → 6.8 MB
+across the three views). The cost is driven by dict *keys*, not job
+counts — a workflow key costs the same whether its count is 5 or 5000,
+and prodview's 24h block carries 530 of 2003 workflow keys.
+
+Both the numerator and the denominator of the Failure % column are
+windowed together (`window_detail[w].wf_totals`). Windowing only the
+numerator would divide windowed failures by a 7d total and understate
+failure rates.
+
 ### 4.6 Job Status Mapping
 
 | JobStatus | Name      | Tracked in job-level views? |

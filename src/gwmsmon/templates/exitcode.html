@@ -19,7 +19,7 @@
 </div>
 
 {% if detail_windows %}
-<table class="data-table compact" style="margin-bottom:16px">
+<table class="data-table compact window-picker" style="margin-bottom:16px">
   <thead><tr>
     <th>Window</th>
     {% if code %}
@@ -33,8 +33,8 @@
   <tbody>
   {% for wlabel in ['1h', '24h', '7d'] %}
   {% set wval = detail_windows.get(wlabel, {}) if detail_windows.get(wlabel) is mapping else detail_windows.get(wlabel, 0) %}
-  <tr>
-    <td>{{ wlabel }}</td>
+  <tr class="{% if wlabel == window %}window-active{% endif %}">
+    <td><a href="?hours={{ window_hours.get(wlabel, 168) }}">{{ wlabel }}</a></td>
     {% if code %}
     <td>{{ wval|fmt }}</td>
     {% else %}
@@ -51,7 +51,7 @@
 
 {% if workflows %}
 <div class="section">
-  <h2>{{ view_cfg.entity_label }}s ({{ workflows|length }})</h2>
+  <h2>{{ view_cfg.entity_label }}s ({{ workflows|length }}) <span class="window-tag">last {{ window }}</span></h2>
   <input type="text" class="table-filter" placeholder="Filter..." data-table="wf-table">
   <div class="table-scroll">
   <table class="data-table sortable" id="wf-table" data-sort-default="1:desc">
@@ -86,7 +86,7 @@
 
 {% if sites %}
 <div class="section">
-  <h2>Sites ({{ sites|length }})</h2>
+  <h2>Sites ({{ sites|length }}) <span class="window-tag">last {{ window }}</span></h2>
   <div class="table-scroll">
   <table class="data-table sortable" data-sort-default="1:desc">
     <thead>
@@ -110,7 +110,7 @@
 
 {% if users %}
 <div class="section">
-  <h2>Users ({{ users|length }})</h2>
+  <h2>Users ({{ users|length }}) <span class="window-tag">last {{ window }}</span></h2>
   <div class="table-scroll">
   <table class="data-table sortable" data-sort-default="1:desc">
     <thead>

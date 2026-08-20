@@ -11,7 +11,7 @@ import logging
 import os
 import time
 
-from flask import (Flask, abort, render_template, redirect,
+from flask import (Flask, abort, render_template, redirect, request,
                    send_from_directory, url_for)
 
 from gwmsmon import config
@@ -96,6 +96,24 @@ def _load_json(basedir, filename):
             return json.load(f)
     except (OSError, json.JSONDecodeError):
         return {}
+
+
+# Window filter for exit-code pages: ?hours=N. Only the windows the
+# collector pre-aggregates are available (see EXIT_CODE_WINDOWS), so an
+# arbitrary N snaps up to the smallest window that covers it. The page
+# always renders the label it actually used.
+WINDOW_HOURS = [(1, "1h"), (24, "24h"), (168, "7d")]
+WINDOW_LABEL_HOURS = {label: hours for hours, label in WINDOW_HOURS}
+
+
+def _resolve_window(hours):
+    """Map a requested hour count to a supported window label."""
+    if not hours or hours <= 0:
+        return "7d"
+    for h, label in WINDOW_HOURS:
+        if hours <= h:
+            return label
+    return "7d"
 
 
 def _freshness(updated):
@@ -1181,12 +1199,31 @@ def create_app(config_path="/etc/gwmsmon.conf"):
         if not detail:
             abort(404)
 
-        total_count = detail.get("total", 0)
-        wf_totals = detail.get("wf_totals", {})
-        wf_failures = detail.get("wf_failures", {})
+        detail_windows = detail.get("windows", {})
+
+        # Window filter. "7d" is served by the flat top-level aggregate
+        # (bucket retention is 7d, so they are the same set); 1h/24h come
+        # from the collector's window_detail. A missing window_detail
+        # (JSON written by an older collector) falls back to the full
+        # aggregate rather than rendering an empty page.
+        window = _resolve_window(request.args.get("hours", type=int))
+        wdetail = detail.get("window_detail", {}).get(window)
+        if wdetail:
+            src_workflows = wdetail.get("workflows", {})
+            wf_totals = wdetail.get("wf_totals", {})
+            wf_failures = wdetail.get("wf_failures", {})
+            src_sites = wdetail.get("sites", {})
+            src_users = wdetail.get("users", {})
+        else:
+            window = "7d"
+            src_workflows = detail.get("workflows", {})
+            wf_totals = detail.get("wf_totals", {})
+            wf_failures = detail.get("wf_failures", {})
+            src_sites = detail.get("sites", {})
+            src_users = detail.get("users", {})
 
         workflows = []
-        for wf, count in detail.get("workflows", {}).items():
+        for wf, count in src_workflows.items():
             wf_total = wf_totals.get(wf, 0)
             wf_fail = wf_failures.get(wf, 0) if code is None else count
             workflows.append({
@@ -1200,20 +1237,28 @@ def create_app(config_path="/etc/gwmsmon.conf"):
         workflows.sort(key=lambda x: -x["count"])
 
         sites = sorted(
-            [{"name": k, "count": v}
-             for k, v in detail.get("sites", {}).items()],
+            [{"name": k, "count": v} for k, v in src_sites.items()],
             key=lambda x: -x["count"],
         )
         users = sorted(
-            [{"name": k, "count": v}
-             for k, v in detail.get("users", {}).items()],
+            [{"name": k, "count": v} for k, v in src_users.items()],
             key=lambda x: -x["count"],
         )
 
+        # Headline counts follow the active window too.
+        wsel = detail_windows.get(window)
+        if isinstance(wsel, dict):
+            total_count = wsel.get("total", 0)
+            overall_failures = wsel.get("failures", 0)
+        elif isinstance(wsel, (int, float)):
+            total_count = wsel
+            overall_failures = detail.get("failures", 0)
+        else:
+            total_count = detail.get("total", 0)
+            overall_failures = detail.get("failures", 0)
+
         summary = _load_json(basedir, "summary.json")
         updated = summary.get("updated", 0)
-        overall_failures = detail.get("failures", 0)
-        detail_windows = detail.get("windows", {})
 
         return render_template(
             "exitcode.html",
@@ -1225,6 +1270,8 @@ def create_app(config_path="/etc/gwmsmon.conf"):
             total_count=total_count,
             total_failures=overall_failures,
             detail_windows=detail_windows,
+            window=window,
+            window_hours=WINDOW_LABEL_HOURS,
             workflows=workflows,
             sites=sites,
             users=users,

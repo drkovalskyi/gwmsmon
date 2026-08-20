@@ -2093,11 +2093,38 @@ class State:
                 wf_failures_map[wf] = sum(v for k, v in codes.items()
                                           if k != "0")
 
+            # Same totals restricted to each window, so the Failure %
+            # column on a window-filtered exit-code page divides a
+            # windowed numerator by a windowed denominator. One pass
+            # over all windows via _window_totals.
+            # {wlabel: {wf: [total, failures]}}
+            wf_window_totals = {wl: {} for wl in EXIT_CODE_WINDOWS}
+            for wf, buckets in self.exit_codes.get(view, {}).items():
+                for wlabel, pair in _window_totals(buckets,
+                                                   now_site).items():
+                    if pair[0]:
+                        wf_window_totals[wlabel][wf] = pair
+
             # Per-code detail files (workflows, sites, users breakdown)
             ec_dir = os.path.join(basedir, "_exitcodes")
             os.makedirs(ec_dir, exist_ok=True)
             now_bucket = int(time.time()) // EXIT_CODE_BUCKET * EXIT_CODE_BUCKET
             view_detail = self.exit_code_detail.get(view, {})
+            # Windows that need their own workflow/site/user breakdown.
+            # "7d" is omitted: bucket retention is EXIT_CODE_WINDOW (7d),
+            # so the flat top-level aggregate already *is* the 7d
+            # breakdown. Emitting it again would double every file for
+            # no new information. 1h + 24h measured ~+26% on the real
+            # pool — the cost is dominated by dict *keys*, not counts
+            # (24h carries ~1/4 of prodview's workflow keys, not 1/7).
+            detail_labels = [wl for wl in EXIT_CODE_WINDOWS if wl != "7d"]
+            detail_cutoffs = [(wl, now_bucket - EXIT_CODE_WINDOWS[wl])
+                              for wl in detail_labels]
+            detail_oldest = (min(c for _, c in detail_cutoffs)
+                             if detail_cutoffs else None)
+            # Cross-code accumulation for _all.json's window_detail.
+            all_wdetail = {wl: {"workflows": {}, "sites": {}, "users": {}}
+                           for wl in detail_labels}
             for code, buckets in view_detail.items():
                 workflows_agg = {}
                 sites_agg = {}
@@ -2107,21 +2134,51 @@ class State:
                 code_windows = {}
                 for wlabel, wsec in EXIT_CODE_WINDOWS.items():
                     code_windows[wlabel] = 0
+                wdetail = {wl: {"workflows": {}, "sites": {}, "users": {}}
+                           for wl in detail_labels}
                 for ts, mb in buckets.items():
-                    for wf, n in mb.get("workflows", {}).items():
+                    mb_wfs = mb.get("workflows", {})
+                    mb_sites = mb.get("sites", {})
+                    mb_users = mb.get("users", {})
+                    for wf, n in mb_wfs.items():
                         workflows_agg.setdefault(wf, 0)
                         workflows_agg[wf] += n
                         code_total += n
-                    for s, n in mb.get("sites", {}).items():
+                    for s, n in mb_sites.items():
                         sites_agg.setdefault(s, 0)
                         sites_agg[s] += n
-                    for u, n in mb.get("users", {}).items():
+                    for u, n in mb_users.items():
                         users_agg.setdefault(u, 0)
                         users_agg[u] += n
-                    bucket_count = sum(mb.get("workflows", {}).values())
+                    bucket_count = sum(mb_wfs.values())
                     for wlabel, wsec in EXIT_CODE_WINDOWS.items():
                         if ts >= now_bucket - wsec:
                             code_windows[wlabel] += bucket_count
+                    if detail_oldest is None or ts < detail_oldest:
+                        continue
+                    for wl, cutoff in detail_cutoffs:
+                        if ts < cutoff:
+                            continue
+                        for dst in (wdetail[wl], all_wdetail[wl]):
+                            dw = dst["workflows"]
+                            for wf, n in mb_wfs.items():
+                                dw[wf] = dw.get(wf, 0) + n
+                            ds = dst["sites"]
+                            for s, n in mb_sites.items():
+                                ds[s] = ds.get(s, 0) + n
+                            du = dst["users"]
+                            for u, n in mb_users.items():
+                                du[u] = du.get(u, 0) + n
+                window_detail = {}
+                for wl in detail_labels:
+                    d = wdetail[wl]
+                    if not d["workflows"]:
+                        continue
+                    wtot = wf_window_totals.get(wl, {})
+                    d["count"] = sum(d["workflows"].values())
+                    d["wf_totals"] = {wf: wtot.get(wf, (0, 0))[0]
+                                      for wf in d["workflows"]}
+                    window_detail[wl] = d
                 safe_code = code.replace(":", "_")
                 _atomic_json(os.path.join(ec_dir,
                                           "{}.json".format(safe_code)), {
@@ -2129,6 +2186,7 @@ class State:
                     "code": code,
                     "total": code_total,
                     "windows": code_windows,
+                    "window_detail": window_detail,
                     "workflows": workflows_agg,
                     "wf_totals": {wf: wf_totals.get(wf, 0)
                                   for wf in workflows_agg},
@@ -2155,11 +2213,25 @@ class State:
                         all_users[u] += n
             all_total = sum(all_workflows.values())
             all_fail = sum(wf_failures_map.values())
+            # Windowed breakdowns, accumulated across codes above.
+            all_window_detail = {}
+            for wl in detail_labels:
+                d = all_wdetail[wl]
+                if not d["workflows"]:
+                    continue
+                wtot = wf_window_totals.get(wl, {})
+                d["count"] = sum(d["workflows"].values())
+                d["wf_totals"] = {wf: wtot.get(wf, (0, 0))[0]
+                                  for wf in d["workflows"]}
+                d["wf_failures"] = {wf: wtot.get(wf, (0, 0))[1]
+                                    for wf in d["workflows"]}
+                all_window_detail[wl] = d
             _atomic_json(os.path.join(ec_dir, "_all.json"), {
                 "updated": self.updated,
                 "total": all_total,
                 "failures": all_fail,
                 "windows": windows,
+                "window_detail": all_window_detail,
                 "workflows": all_workflows,
                 "wf_totals": wf_totals,
                 "wf_failures": wf_failures_map,

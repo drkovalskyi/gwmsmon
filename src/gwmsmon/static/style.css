@@ -359,3 +359,25 @@ details.section:not([open]) > summary h2::before {
   top: 0;
   z-index: 1;
 }
+
+/* Exit-code page window picker */
+.window-picker tbody tr.window-active {
+  background: var(--bg-row-hover);
+}
+.window-picker tbody tr.window-active td:first-child a {
+  font-weight: 700;
+}
+.window-picker tbody tr.window-active td:first-child::before {
+  content: "\25b8\00a0";
+  color: var(--text-heading);
+}
+.window-tag {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  border: 1px solid var(--border-mid);
+  border-radius: 10px;
+  padding: 1px 8px;
+  vertical-align: middle;
+  margin-left: 6px;
+}

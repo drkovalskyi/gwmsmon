@@ -2029,6 +2029,26 @@ class State:
                         "processing_eff": eff7d.get("processing_eff", 0),
                         "lt_running_eff": lt_re,
                         "lt_processing_eff": lt_pe,
+                        # Per-window completions + efficiency so the
+                        # overview's ?hours= filter can retarget the
+                        # Done/Fail/Eff columns. wf_windows and wf_eff
+                        # are computed above for every window and were
+                        # previously discarded except 7d.
+                        "windows": {
+                            wl: {
+                                "total": wf_windows.get(wl, {}).get(
+                                    "total", 0),
+                                "failures": wf_windows.get(wl, {}).get(
+                                    "failures", 0),
+                                "failure_rate": wf_windows.get(wl, {}).get(
+                                    "failure_rate", 0),
+                                "running_eff": wf_eff.get(wl, {}).get(
+                                    "running_eff", 0),
+                                "processing_eff": wf_eff.get(wl, {}).get(
+                                    "processing_eff", 0),
+                            }
+                            for wl in EXIT_CODE_WINDOWS
+                        },
                     }
                 wf_w1h = wf_windows.get("1h", {})
                 if not needs_write:
@@ -2249,18 +2269,22 @@ class State:
             # Cross-reference keyed by the same entity the overview table
             # uses (request for prodview, user for analysis/global) so the
             # JS filter and the per-user efficiency column key off one
-            # value. Each (entity, site) entry carries 1h AND 7d weights:
-            #   [done1h, fail1h, cpu1h, wall1h, sok1h, sall1h,
-            #    done7d, fail7d, cpu7d, wall7d, sok7d, sall7d]
+            # value. Each (entity, site) entry carries all three windows
+            # in fixed 6-wide blocks, so the JS can index a window by
+            # offset (1h=0, 24h=6, 7d=12) and re-weight whichever window
+            # ?hours= selected:
+            #   [done, fail, cpu, wall, sok, sall] x (1h, 24h, 7d)
             # Real sites only — the no-site bucket never enters.
             completion_xref = {}
             cutoff_1h = now_site - EXIT_CODE_WINDOWS["1h"]
+            cutoff_24h = now_site - EXIT_CODE_WINDOWS["24h"]
             cutoff_7d = now_site - EXIT_CODE_WINDOWS["7d"]
             view_cutoffs, view_oldest = _window_cutoffs(now_site)
             for wf, site_data in self.exit_codes_by_site.get(view, {}).items():
                 ent = wf if view == "prodview" else wf.split("/", 1)[0]
                 for site, buckets in site_data.items():
                     wf_site_done = wf_site_fail = 0
+                    wf_site_done24 = wf_site_fail24 = 0
                     wf_site_done7 = wf_site_fail7 = 0
                     sc7_dst = site_codes_7d.setdefault(site, {})
                     sc1_dst = site_codes_1h.setdefault(site, {})
@@ -2282,6 +2306,9 @@ class State:
                             wf_site_fail7 += fail
                             for code, cnt in codes.items():
                                 sc7_dst[code] = sc7_dst.get(code, 0) + cnt
+                        if ts >= cutoff_24h:
+                            wf_site_done24 += tot
+                            wf_site_fail24 += fail
                         if ts >= cutoff_1h:
                             for code, cnt in codes.items():
                                 sc1_dst[code] = sc1_dst.get(code, 0) + cnt
@@ -2289,25 +2316,38 @@ class State:
                                 if code != "0":
                                     wf_site_fail += cnt
                     if wf_site_done7 and site not in ("Unknown", "unknown"):
-                        # Per-(wf,site) efficiency weights, 1h and 7d.
+                        # Per-(wf,site) efficiency weights, 1h/24h/7d.
                         eff_b = self.efficiency_by_site.get(
                             view, {}).get(wf, {}).get(site, {})
                         c1 = w1 = o1 = a1 = 0
+                        c24 = w24 = o24 = a24 = 0
                         c7 = w7 = o7 = a7 = 0
                         for ts, b in eff_b.items():
                             if ts < cutoff_7d:
                                 continue
-                            c7 += b.get("cpu", 0)
-                            w7 += b.get("wall_cpus", 0)
-                            o7 += b.get("slot_ok", 0)
-                            a7 += b.get("slot_all", 0)
+                            bc = b.get("cpu", 0)
+                            bw = b.get("wall_cpus", 0)
+                            bo = b.get("slot_ok", 0)
+                            ba = b.get("slot_all", 0)
+                            c7 += bc
+                            w7 += bw
+                            o7 += bo
+                            a7 += ba
+                            if ts >= cutoff_24h:
+                                c24 += bc
+                                w24 += bw
+                                o24 += bo
+                                a24 += ba
                             if ts >= cutoff_1h:
-                                c1 += b.get("cpu", 0)
-                                w1 += b.get("wall_cpus", 0)
-                                o1 += b.get("slot_ok", 0)
-                                a1 += b.get("slot_all", 0)
+                                c1 += bc
+                                w1 += bw
+                                o1 += bo
+                                a1 += ba
                         vals = [wf_site_done, wf_site_fail,
                                 round(c1), round(w1), round(o1), round(a1),
+                                wf_site_done24, wf_site_fail24,
+                                round(c24), round(w24), round(o24),
+                                round(a24),
                                 wf_site_done7, wf_site_fail7,
                                 round(c7), round(w7), round(o7), round(a7)]
                         ent_sites = completion_xref.setdefault(ent, {})
@@ -2315,7 +2355,7 @@ class State:
                         if acc is None:
                             ent_sites[site] = vals
                         else:
-                            for i in range(12):
+                            for i in range(18):
                                 acc[i] += vals[i]
             for site, site_wins in view_site_ec.items():
                 for w in site_wins.values():
@@ -2889,23 +2929,31 @@ class State:
 
             view_data = snap[view]
 
-            # Compute 7d averages from timeseries
-            cutoff_7d = time.time() - 7 * 86400
+            # Averages from timeseries, per window. The overview stats
+            # table has one row per window, so each needs its own mean
+            # of the same _summary points.
+            now_avg = time.time()
             ts_summary = self.timeseries.get(view, {}).get(
                 "_summary", {})
-            avgs_7d = {}
-            for key in ("Running", "MatchingIdle",
-                        "CpusInUse", "CpusPending"):
-                pts = ts_summary.get(key, {"t": [], "v": []})
-                vals = [v for t, v in zip(pts["t"], pts["v"])
-                        if t >= cutoff_7d]
-                avgs_7d[key] = round(sum(vals) / len(vals)) if vals else 0
+            avgs = {}
+            for wlabel, wsec in EXIT_CODE_WINDOWS.items():
+                cutoff = now_avg - wsec
+                out = {}
+                for key in ("Running", "MatchingIdle",
+                            "CpusInUse", "CpusPending"):
+                    pts = ts_summary.get(key, {"t": [], "v": []})
+                    vals = [v for t, v in zip(pts["t"], pts["v"])
+                            if t >= cutoff]
+                    out[key] = round(sum(vals) / len(vals)) if vals else 0
+                avgs[wlabel] = out
 
             summary_out = {
                 "updated": self.updated,
                 "schedds": view_data.get("schedds", {}),
                 "totals": view_data.get("totals", {}),
-                "averages_7d": avgs_7d,
+                # Kept for compatibility with the existing template key.
+                "averages_7d": avgs.get("7d", {}),
+                "averages": avgs,
             }
             if view == "prodview":
                 summary_out["priorities"] = view_data.get("priorities", {})

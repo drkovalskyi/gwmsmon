@@ -75,9 +75,10 @@ def test_headline_excludes_unknown_and_emits_weights(tmp_path):
 
 def test_completion_xref_keyed_by_user_with_7d_weights(tmp_path):
     """analysisview completion_cross_reference is keyed by user (not
-    user/task) and each (user, site) entry carries 1h + 7d weights, so
-    the JS can re-weight the headline when filtering by user. The
-    no-site bucket never appears."""
+    user/task) and each (user, site) entry carries 1h + 24h + 7d
+    weights, so the JS can re-weight the headline when filtering by user
+    and can retarget columns to the ?hours= window. The no-site bucket
+    never appears."""
     s = State()
     s.updated = int(time.time())
     minute = int(time.time()) // EXIT_CODE_BUCKET * EXIT_CODE_BUCKET - EXIT_CODE_BUCKET
@@ -95,8 +96,12 @@ def test_completion_xref_keyed_by_user_with_7d_weights(tmp_path):
     # No-site bucket excluded.
     assert "Unknown" not in xref["alice"]
     vals = xref["alice"]["T2_US_MIT"]
-    assert len(vals) == 12
-    # 1h block: done, fail, cpu, wall, slot_ok, slot_all
-    assert vals[:6] == [8, 0, 800, 1000, 900, 1000]
-    # 7d block mirrors it (single recent bucket is in both windows)
-    assert vals[6:] == [8, 0, 800, 1000, 900, 1000]
+    # Three fixed 6-wide blocks so the JS can index a window by offset:
+    # 1h=0, 24h=6, 7d=12.
+    assert len(vals) == 18
+    block = [8, 0, 800, 1000, 900, 1000]  # done, fail, cpu, wall, sok, sall
+    # The single seeded bucket is recent, so it lands in all three
+    # windows and every block mirrors the others.
+    assert vals[0:6] == block
+    assert vals[6:12] == block
+    assert vals[12:18] == block

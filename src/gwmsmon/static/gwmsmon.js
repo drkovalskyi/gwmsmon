@@ -164,6 +164,19 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
   var viewMatch = location.pathname.match(/^\/(\w+)\//);
   var view = viewMatch ? viewMatch[1] : '';
 
+  // completion_cross_reference entries are three fixed 6-wide blocks:
+  // [done, fail, cpu, wall, slot_ok, slot_all] x (1h, 24h, 7d).
+  // WIN_OFF maps a window label to its block offset.
+  var XREF_LEN = 18;
+  var WIN_OFF = {'1h': 0, '24h': 6, '7d': 12};
+  // Which window the server rendered the Done/Fail/Eff columns for
+  // (?hours=N). The tables' own cells must be rewritten from this
+  // block; the stats rows keep their own fixed windows.
+  var winBar = document.querySelector('.window-bar');
+  var selWin = (winBar && winBar.dataset.window) || '7d';
+  var selOff = WIN_OFF[selWin] !== undefined ? WIN_OFF[selWin] : 12;
+  function zeros() { return new Array(XREF_LEN).fill(0); }
+
   // Load cross-reference data, then apply filters if inputs have values
   var crossRef = null;
   var completionXref = null;
@@ -213,17 +226,22 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
   function updateHeadlineFromSites(writeCurrent) {
     if (!sitesTable) return;
     var c1 = 0, w1 = 0, o1 = 0, a1 = 0;  // 1h cpu, wall, slot_ok, slot_all
+    var c2 = 0, w2 = 0, o2 = 0, a2 = 0;  // 24h
     var c7 = 0, w7 = 0, o7 = 0, a7 = 0;  // 7d
     sitesTable.querySelectorAll('tbody tr').forEach(function(row) {
       if (row.style.display === 'none') return;
       var d = row.dataset;
-      c1 += parseFloat(d.cpu1h)    || 0; w1 += parseFloat(d.wall1h)    || 0;
-      o1 += parseFloat(d.slotok1h) || 0; a1 += parseFloat(d.slotall1h) || 0;
-      c7 += parseFloat(d.cpu)      || 0; w7 += parseFloat(d.wall)      || 0;
-      o7 += parseFloat(d.slotok)   || 0; a7 += parseFloat(d.slotall)   || 0;
+      c1 += parseFloat(d.cpu1h)     || 0; w1 += parseFloat(d.wall1h)     || 0;
+      o1 += parseFloat(d.slotok1h)  || 0; a1 += parseFloat(d.slotall1h)  || 0;
+      c2 += parseFloat(d.cpu24h)    || 0; w2 += parseFloat(d.wall24h)    || 0;
+      o2 += parseFloat(d.slotok24h) || 0; a2 += parseFloat(d.slotall24h) || 0;
+      c7 += parseFloat(d.cpu)       || 0; w7 += parseFloat(d.wall)       || 0;
+      o7 += parseFloat(d.slotok)    || 0; a7 += parseFloat(d.slotall)    || 0;
     });
     setEff('stat-cpu-eff-7d', c7, w7, 0.5);
     setEff('stat-proc-eff-7d', o7, a7, 0.8);
+    setEff('stat-cpu-eff-24h', c2, w2, 0.5);
+    setEff('stat-proc-eff-24h', o2, a2, 0.8);
     if (writeCurrent) {
       setEff('stat-cpu-eff', c1, w1, 0.5);
       setEff('stat-proc-eff', o1, a1, 0.8);
@@ -232,29 +250,32 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
   updateHeadlineFromSites(true);
 
   // Rewrite a workflow row's cells to a site-subset contribution.
-  // wc = [R,I,C,P]; comp = 12-el [1h done,fail,cpu,wall,sok,sall,
-  // 7d done,fail,cpu,wall,sok,sall]. Cell layout differs per view.
+  // wc = [R,I,C,P]; comp = 18-el, three 6-wide window blocks (see
+  // WIN_OFF). The Done/Fail/Eff cells show whichever window the server
+  // rendered, so they read from selOff. Cell layout differs per view.
   function updateWfRowCells(view, cells, wc, comp) {
     function eff(num, den) { return den ? num / den : 0; }
+    var o = selOff;
     if (view === 'prodview') {
-      // Name Prio R I C P Done Fail Fail% CpuEff ProcEff (1h subset)
+      // Name Prio R I C P Done Fail Fail% CpuEff ProcEff (site subset)
       cells[2].textContent = fmt(wc[0]); cells[3].textContent = fmt(wc[1]);
       cells[4].textContent = fmt(wc[2]); cells[5].textContent = fmt(wc[3]);
-      if (cells[6]) cells[6].textContent = fmt(comp[0]);
-      if (cells[7]) cells[7].textContent = fmt(comp[1]);
+      var done = comp[o], fail = comp[o + 1];
+      if (cells[6]) cells[6].textContent = fmt(done);
+      if (cells[7]) cells[7].textContent = fmt(fail);
       if (cells[8]) {
-        cells[8].textContent = comp[0] ? (comp[1] / comp[0] * 100).toFixed(1) + '%' : '';
-        cells[8].className = (comp[0] && comp[1] / comp[0] > 0.05) ? 'warn' : '';
+        cells[8].textContent = done ? (fail / done * 100).toFixed(1) + '%' : '';
+        cells[8].className = (done && fail / done > 0.05) ? 'warn' : '';
       }
-      var ce = eff(comp[2], comp[3]), pe = eff(comp[4], comp[5]);
-      if (cells[9]) { cells[9].textContent = comp[0] ? (ce * 100).toFixed(1) + '%' : ''; cells[9].className = ce && ce < 0.5 ? 'warn' : ''; }
-      if (cells[10]) { cells[10].textContent = comp[0] ? (pe * 100).toFixed(1) + '%' : ''; cells[10].className = pe && pe < 0.8 ? 'warn' : ''; }
+      var ce = eff(comp[o + 2], comp[o + 3]), pe = eff(comp[o + 4], comp[o + 5]);
+      if (cells[9]) { cells[9].textContent = done ? (ce * 100).toFixed(1) + '%' : ''; cells[9].className = ce && ce < 0.5 ? 'warn' : ''; }
+      if (cells[10]) { cells[10].textContent = done ? (pe * 100).toFixed(1) + '%' : ''; cells[10].className = pe && pe < 0.8 ? 'warn' : ''; }
     } else if (view === 'analysisview') {
       // Name R I C P CpuEff(7d)
       cells[1].textContent = fmt(wc[0]); cells[2].textContent = fmt(wc[1]);
       cells[3].textContent = fmt(wc[2]); cells[4].textContent = fmt(wc[3]);
-      var ce7 = eff(comp[8], comp[9]);
-      if (cells[5]) { cells[5].textContent = comp[6] ? (ce7 * 100).toFixed(1) + '%' : ''; cells[5].className = ce7 && ce7 < 0.5 ? 'warn' : ''; }
+      var ce7 = eff(comp[14], comp[15]);
+      if (cells[5]) { cells[5].textContent = comp[12] ? (ce7 * 100).toFixed(1) + '%' : ''; cells[5].className = ce7 && ce7 < 0.5 ? 'warn' : ''; }
     } else {
       // globalview: Name Group R I C P
       cells[2].textContent = fmt(wc[0]); cells[3].textContent = fmt(wc[1]);
@@ -282,6 +303,8 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     var visibleWfs = new Set();
     var totals = {running: 0, idle: 0, cpusUse: 0, cpusPend: 0, count: 0,
                   done: 0, fail: 0, cpu: 0, wallCpus: 0, slotOk: 0, slotAll: 0,
+                  done24: 0, fail24: 0,
+                  cpu24: 0, wall24: 0, slotOk24: 0, slotAll24: 0,
                   cpu7: 0, wall7: 0, slotOk7: 0, slotAll7: 0};
     wfTable.querySelectorAll('tbody tr').forEach(function(row) {
       var textMatch = !wfFilter || row.textContent.toLowerCase().indexOf(wfFilter) !== -1;
@@ -290,14 +313,14 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
       var cr = (crossRef && name) ? crossRef[name] : null;
       var cx = (completionXref && name) ? completionXref[name] : null;
       var wfCounts = null; // [R, I, C, P] over included sites
-      var wfComp = null;   // 12-el: 1h[done,fail,cpu,wall,sok,sall] + 7d[...]
+      var wfComp = null;   // 18-el: [done,fail,cpu,wall,sok,sall] x 1h/24h/7d
       // Build a site-subset contribution from the cross-references when
       // any filter is active. matchingSites (set only under a site
       // filter) restricts which sites count; otherwise all sites count
       // (exact totals for a workflow/user filter).
       if (anyFilter && (cr || cx)) {
         wfCounts = [0, 0, 0, 0];
-        wfComp = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        wfComp = zeros();
         var touched = false;
         if (cr) {
           for (var s in cr) {
@@ -313,7 +336,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
             if (matchingSites && !matchingSites.has(s)) continue;
             touched = true;
             var cv = cx[s];
-            for (var ci = 0; ci < 12; ci++) wfComp[ci] += cv[ci] || 0;
+            for (var ci = 0; ci < XREF_LEN; ci++) wfComp[ci] += cv[ci] || 0;
           }
         }
         if (matchingSites) siteMatch = touched;
@@ -361,11 +384,19 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
           totals.done += wfComp[0]; totals.fail += wfComp[1];
           totals.cpu += wfComp[2]; totals.wallCpus += wfComp[3];
           totals.slotOk += wfComp[4]; totals.slotAll += wfComp[5];
-          totals.cpu7 += wfComp[8]; totals.wall7 += wfComp[9];
-          totals.slotOk7 += wfComp[10]; totals.slotAll7 += wfComp[11];
+          totals.done24 += wfComp[6]; totals.fail24 += wfComp[7];
+          totals.cpu24 += wfComp[8]; totals.wall24 += wfComp[9];
+          totals.slotOk24 += wfComp[10]; totals.slotAll24 += wfComp[11];
+          totals.cpu7 += wfComp[14]; totals.wall7 += wfComp[15];
+          totals.slotOk7 += wfComp[16]; totals.slotAll7 += wfComp[17];
         } else {
-          totals.done += parseInt(row.dataset.done) || 0;
-          totals.fail += parseInt(row.dataset.fail) || 0;
+          // No cross-ref for this row. stat-done/stat-fail-rate live in
+          // the 1h row, so fall back to the 1h attributes — data-done
+          // carries the ?hours= selected window, not 1h.
+          totals.done += parseInt(row.dataset.done1h) || 0;
+          totals.fail += parseInt(row.dataset.fail1h) || 0;
+          totals.done24 += parseInt(row.dataset.done24h) || 0;
+          totals.fail24 += parseInt(row.dataset.fail24h) || 0;
         }
       }
     });
@@ -383,6 +414,11 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
       el.textContent = rate;
       el.className = 'stat-value' + ((totals.done && totals.fail / totals.done > 0.05) ? ' warn' : '');
     }
+    if ((el = document.getElementById('stat-done-24h'))) el.textContent = fmt(totals.done24);
+    if ((el = document.getElementById('stat-fail-rate-24h'))) {
+      el.textContent = totals.done24 ? (totals.fail24 / totals.done24 * 100).toFixed(1) + '%' : '';
+      el.className = (totals.done24 && totals.fail24 / totals.done24 > 0.05) ? 'warn' : '';
+    }
     // Efficiency headline. When a workflow/user filter is active, drive
     // both windows from the exact per-(entity,site) weights accumulated
     // above (totals). Otherwise updateHeadlineFromSites (called at the
@@ -390,6 +426,8 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     if (wfFilter) {
       setEff('stat-cpu-eff', totals.cpu, totals.wallCpus, 0.5);
       setEff('stat-proc-eff', totals.slotOk, totals.slotAll, 0.8);
+      setEff('stat-cpu-eff-24h', totals.cpu24, totals.wall24, 0.5);
+      setEff('stat-proc-eff-24h', totals.slotOk24, totals.slotAll24, 0.8);
       setEff('stat-cpu-eff-7d', totals.cpu7, totals.wall7, 0.5);
       setEff('stat-proc-eff-7d', totals.slotOk7, totals.slotAll7, 0.8);
     }
@@ -399,7 +437,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
       if (wfFilter && crossRef) {
         // Workflow filter active: recompute site values from visible workflows
         var siteTotals = {};
-        var siteCompTotals = {};  // {site: 12-el [1h..., 7d...]}
+        var siteCompTotals = {};  // {site: 18-el, 1h/24h/7d blocks}
         visibleWfs.forEach(function(wf) {
           var sites = crossRef[wf];
           if (sites) {
@@ -415,19 +453,19 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
             for (var site in cSites) {
               var cv = cSites[site];
               var sc = siteCompTotals[site];
-              if (!sc) { sc = [0,0,0,0,0,0,0,0,0,0,0,0]; siteCompTotals[site] = sc; }
-              for (var ci = 0; ci < 12; ci++) sc[ci] += cv[ci] || 0;
+              if (!sc) { sc = zeros(); siteCompTotals[site] = sc; }
+              for (var ci = 0; ci < XREF_LEN; ci++) sc[ci] += cv[ci] || 0;
             }
           }
         });
         sitesTable.querySelectorAll('tbody tr').forEach(function(row) {
           var site = row.dataset.name;
           var counts = siteTotals[site] || [0,0,0,0];
-          var comp = siteCompTotals[site] || [0,0,0,0,0,0,0,0,0,0,0,0];
-          // Site table completion columns are all 7d: done7d=comp[6],
-          // fail7d=comp[7], cpu7d=comp[8], wall7d=comp[9],
-          // slotok7d=comp[10], slotall7d=comp[11].
-          var done7 = comp[6], fail7 = comp[7];
+          var comp = siteCompTotals[site] || zeros();
+          // The site table's completion columns show the ?hours=
+          // selected window, so read that block: done=comp[selOff],
+          // fail=+1, cpu=+2, wall=+3, slot_ok=+4, slot_all=+5.
+          var doneSel = comp[selOff], failSel = comp[selOff + 1];
           var cells = row.querySelectorAll('td');
           cells[1].textContent = fmt(counts[0]);
           cells[2].textContent = fmt(counts[1]);
@@ -435,20 +473,20 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
           cells[4].textContent = fmt(counts[3]);
           // Restore original UniquePressure
           if (cells[5] && row._origCells) cells[5].innerHTML = row._origCells[5];
-          // Update completion columns (7d)
-          if (cells[6]) cells[6].textContent = fmt(done7);
-          if (cells[7]) cells[7].textContent = fmt(fail7);
+          // Update completion columns (selected window)
+          if (cells[6]) cells[6].textContent = fmt(doneSel);
+          if (cells[7]) cells[7].textContent = fmt(failSel);
           if (cells[8]) {
-            cells[8].textContent = done7 ? (fail7 / done7 * 100).toFixed(1) + '%' : '';
-            cells[8].className = (done7 && fail7 / done7 > 0.05) ? 'warn' : '';
+            cells[8].textContent = doneSel ? (failSel / doneSel * 100).toFixed(1) + '%' : '';
+            cells[8].className = (doneSel && failSel / doneSel > 0.05) ? 'warn' : '';
           }
-          // Efficiency columns (7d)
-          var sCpuEff = comp[9] ? comp[8] / comp[9] : 0;
-          var sProcEff = comp[11] ? comp[10] / comp[11] : 0;
-          if (cells[9]) { cells[9].textContent = done7 ? (sCpuEff * 100).toFixed(1) + '%' : ''; cells[9].className = sCpuEff && sCpuEff < 0.5 ? 'warn' : ''; }
-          if (cells[10]) { cells[10].textContent = done7 ? (sProcEff * 100).toFixed(1) + '%' : ''; cells[10].className = sProcEff && sProcEff < 0.8 ? 'warn' : ''; }
+          // Efficiency columns (selected window)
+          var sCpuEff = comp[selOff + 3] ? comp[selOff + 2] / comp[selOff + 3] : 0;
+          var sProcEff = comp[selOff + 5] ? comp[selOff + 4] / comp[selOff + 5] : 0;
+          if (cells[9]) { cells[9].textContent = doneSel ? (sCpuEff * 100).toFixed(1) + '%' : ''; cells[9].className = sCpuEff && sCpuEff < 0.5 ? 'warn' : ''; }
+          if (cells[10]) { cells[10].textContent = doneSel ? (sProcEff * 100).toFixed(1) + '%' : ''; cells[10].className = sProcEff && sProcEff < 0.8 ? 'warn' : ''; }
           var siteTextMatch = !siteFilter || site.toLowerCase().indexOf(siteFilter) !== -1;
-          var hasData = counts[0] || counts[1] || done7;
+          var hasData = counts[0] || counts[1] || doneSel;
           row.style.display = (siteTextMatch && hasData) ? '' : 'none';
         });
       } else {

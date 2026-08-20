@@ -381,6 +381,30 @@ windowed together (`window_detail[w].wf_totals`). Windowing only the
 numerator would divide windowed failures by a 7d total and understate
 failure rates.
 
+**Overview window filter:** `/<view>/` accepts the same `?hours=N`,
+retargeting the Workflows and Sites tables' Done/Fail/Fail%/CPU Eff/
+Proc Eff columns. Sources: `wf_completion[wf].windows[w]` (per-window
+totals *and* efficiency) and `site_exit_codes[site][w]` /
+`[site].efficiency[w]`. The prodview Workflows table's CPU Eff / Proc
+Eff previously showed *lifetime* efficiency; they now follow the
+selected window, consistent with the Done/Fail columns beside them.
+
+The overview stats table is not filtered — it carries a fixed row per
+window (1h / 24h / 7d), each with its own mean from
+`summary.json:averages[w]`.
+
+`completion_cross_reference.json` entries are three fixed 6-wide
+blocks, `[done, fail, cpu, wall_cpus, slot_ok, slot_all]` for 1h, 24h,
+then 7d. The frontend indexes a window by offset (1h=0, 24h=6, 7d=12)
+to re-weight efficiency over a filtered subset, so the block width and
+order are a contract — `tests/test_overview_window.py` pins both.
+
+Note the sparsity consequence: under `?hours=1` a workflow with no
+completions in the last hour correctly shows zeros. Windowed
+efficiency is a ratio of sums weighted by wall-cpu time, so a window
+holding few core-hours yields a noisy or empty figure rather than a
+wrong one.
+
 ### 4.6 Job Status Mapping
 
 | JobStatus | Name      | Tracked in job-level views? |

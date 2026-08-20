@@ -360,14 +360,14 @@ details.section:not([open]) > summary h2::before {
   z-index: 1;
 }
 
-/* Exit-code page window picker */
-.window-picker tbody tr.window-active {
+/* Window picker: exit-code pages and overview Completion Summary */
+tbody tr.window-active {
   background: var(--bg-row-hover);
 }
-.window-picker tbody tr.window-active td:first-child a {
+tbody tr.window-active td:first-child a {
   font-weight: 700;
 }
-.window-picker tbody tr.window-active td:first-child::before {
+tbody tr.window-active td:first-child::before {
   content: "\25b8\00a0";
   color: var(--text-heading);
 }
@@ -380,4 +380,31 @@ details.section:not([open]) > summary h2::before {
   padding: 1px 8px;
   vertical-align: middle;
   margin-left: 6px;
+}
+
+/* Overview completion-window selector */
+.window-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 10px;
+  font-size: 13px;
+}
+.window-bar-label {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+.window-opt {
+  padding: 2px 10px;
+  border: 1px solid var(--border-mid);
+  border-radius: 12px;
+  color: var(--text-link);
+  text-decoration: none;
+  font-weight: 600;
+}
+.window-opt:hover { background: var(--bg-row-hover); }
+.window-opt-active {
+  background: var(--nav-bg);
+  border-color: var(--nav-bg);
+  color: #fff;
 }

@@ -373,12 +373,22 @@ def create_app(config_path="/etc/gwmsmon.conf"):
                                  for d in fairshare.values()),
             }
 
+        # Window filter for the Workflows/Sites tables. Falls back to
+        # "7d" when the collector hasn't written per-window data yet.
+        window = _resolve_window(request.args.get("hours", type=int))
+        averages = summary.get("averages", {})
+        if not averages:
+            averages = {"7d": summary.get("averages_7d", {})}
+
         return render_template(
             "overview.html",
             view=view,
             view_cfg=view_cfg,
             totals=summary.get("totals", {}),
             averages_7d=summary.get("averages_7d", {}),
+            averages=averages,
+            window=window,
+            window_hours=WINDOW_LABEL_HOURS,
             workflows=sorted_wf,
             sites=sorted_sites,
             exit_codes=exit_codes,

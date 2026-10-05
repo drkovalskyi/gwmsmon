@@ -96,6 +96,18 @@ def test_sites_page_renders(client, view):
     assert rv.status_code == 200
 
 
+@pytest.mark.parametrize("view,has_eff",
+                         [("prodview", True), ("analysisview", False),
+                          ("globalview", False)])
+def test_sites_page_eff_panels(client, view, has_eff):
+    """Efficiency panels only where the site timeseries carries
+    CPUEff/ProcEff (prodview)."""
+    html = client.get(f"/{view}/sites").get_data(as_text=True)
+    assert ('id="site-panel-bar"' in html) is has_eff
+    assert ('data-chart-type="site-eff"' in html) is has_eff
+    assert 'data-chart-type="site-monitor"' in html
+
+
 def test_status_page_renders(client):
     rv = client.get("/status")
     assert rv.status_code == 200

@@ -86,6 +86,7 @@
   <div class="chart" data-src="/{{ view }}/tsdata/summary" data-interval="daily"></div>
   <div class="chart" data-src="/{{ view }}/tsdata/summary" data-interval="weekly"></div>
   <div class="chart" data-src="/{{ view }}/json/completion_histogram.json" data-chart-type="histogram"></div>
+  <div class="chart" data-src="/{{ view }}/json/completion_histogram.json" data-chart-type="efficiency"></div>
 </div>
 
 {% if view != 'prodview' %}
@@ -349,6 +350,7 @@
 <div class="tab-pane" id="tab-completion">
   <div class="graphs-row">
     <div class="chart" data-src="/{{ view }}/json/completion_histogram.json" data-chart-type="histogram"></div>
+    <div class="chart" data-src="/{{ view }}/json/completion_histogram.json" data-chart-type="efficiency"></div>
   </div>
 
   {% set wins = exit_codes.get('windows', {}) if exit_codes else {} %}

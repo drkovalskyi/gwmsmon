@@ -94,6 +94,61 @@ def _window_totals(buckets, now_site):
     return out
 
 
+EFF_KEYS = ("cpu", "wall_cpus", "slot_ok", "slot_all")
+NO_SITE = ("Unknown", "unknown")
+
+
+def _efficiency_buckets(eff_by_site):
+    """Per-bucket efficiency weights summed over workflows.
+
+    eff_by_site: {wf: {site: {ts: {cpu, wall_cpus, slot_ok, slot_all}}}}
+    Returns (view_b, site_b): view_b = {ts: weights} over real sites
+    only (same scope as the view headline), site_b = {site: {ts:
+    weights}} for every site.
+    """
+    view_b = {}
+    site_b = {}
+    for wf_sites in eff_by_site.values():
+        for site, buckets in wf_sites.items():
+            sdst = site_b.setdefault(site, {})
+            real = site not in NO_SITE
+            for ts, b in buckets.items():
+                sw = sdst.get(ts)
+                if sw is None:
+                    sw = sdst[ts] = dict.fromkeys(EFF_KEYS, 0)
+                for k in EFF_KEYS:
+                    sw[k] += b.get(k, 0)
+                if real:
+                    vw = view_b.get(ts)
+                    if vw is None:
+                        vw = view_b[ts] = dict.fromkeys(EFF_KEYS, 0)
+                    for k in EFF_KEYS:
+                        vw[k] += b.get(k, 0)
+    return view_b, site_b
+
+
+def _histogram_payload(counts, eff):
+    """Completion histogram as parallel arrays.
+
+    counts: {ts: {"success": N, "failure": N}}
+    eff:    {ts: {cpu, wall_cpus, slot_ok, slot_all}} (seconds)
+    The efficiency arrays let the frontend compute CPU Eff
+    (Σcpu/Σwall_cpus) and Proc Eff (Σslot_ok/Σslot_all) over any
+    bin width as a ratio of sums.
+    """
+    timestamps = sorted(set(counts) | set(eff))
+    zero = {"success": 0, "failure": 0}
+    out = {
+        "bucket_size": EXIT_CODE_BUCKET,
+        "timestamps": timestamps,
+        "success": [counts.get(t, zero)["success"] for t in timestamps],
+        "failure": [counts.get(t, zero)["failure"] for t in timestamps],
+    }
+    for k in EFF_KEYS:
+        out[k] = [round(eff[t][k]) if t in eff else 0 for t in timestamps]
+    return out
+
+
 EOS_LOG_BASE = "/eos/cms/store/logs/prod/recent"
 
 _EOS_PREFIXES = [
@@ -1615,8 +1670,9 @@ class State:
             "wall_cpu_hours": round(wall_cpus / 3600, 1),
         }
 
-    def _build_completion_histogram(self, view):
-        """Build per-bucket success/failure counts for histogram chart."""
+    def _build_completion_histogram(self, view, eff=None):
+        """Build per-bucket success/failure counts for histogram chart,
+        plus per-bucket efficiency weights (eff: {ts: weights})."""
         bucket_totals = {}  # {timestamp: {"success": N, "failure": N}}
         for wf, buckets in self.exit_codes.get(view, {}).items():
             for ts, codes in buckets.items():
@@ -1627,13 +1683,7 @@ class State:
                         bucket_totals[ts]["success"] += count
                     else:
                         bucket_totals[ts]["failure"] += count
-        timestamps = sorted(bucket_totals.keys())
-        return {
-            "bucket_size": EXIT_CODE_BUCKET,
-            "timestamps": timestamps,
-            "success": [bucket_totals[t]["success"] for t in timestamps],
-            "failure": [bucket_totals[t]["failure"] for t in timestamps],
-        }
+        return _histogram_payload(bucket_totals, eff or {})
 
     def _flush_globalview_owner_rollup(self, basedir, flat, now_bucket):
         """Aggregate exit-code/efficiency stats per owner across all
@@ -1934,8 +1984,11 @@ class State:
                 "efficiency": view_eff,
             })
 
-            # Completion histogram
-            histogram = self._build_completion_histogram(view)
+            # Completion histogram (+ per-bucket efficiency weights;
+            # site_eff_b feeds the per-site histograms below)
+            view_eff_b, site_eff_b = _efficiency_buckets(
+                self.efficiency_by_site.get(view, {}))
+            histogram = self._build_completion_histogram(view, view_eff_b)
             histogram["updated"] = self.updated
             _atomic_json(os.path.join(basedir, "completion_histogram.json"),
                          histogram)
@@ -2458,15 +2511,10 @@ class State:
                                 h["failure"] += cnt
             for site, hist in site_hists.items():
                 safe_site = site.replace("/", "_")
-                hist_ts = sorted(hist.keys())
+                payload = _histogram_payload(hist, site_eff_b.get(site, {}))
+                payload["updated"] = self.updated
                 _atomic_json(os.path.join(
-                    sites_dir, f"{safe_site}_histogram.json"), {
-                    "updated": self.updated,
-                    "bucket_size": EXIT_CODE_BUCKET,
-                    "timestamps": hist_ts,
-                    "success": [hist[t]["success"] for t in hist_ts],
-                    "failure": [hist[t]["failure"] for t in hist_ts],
-                })
+                    sites_dir, f"{safe_site}_histogram.json"), payload)
 
             _ts["site_hists"] = _t.perf_counter() - _t0; _t0 = _t.perf_counter()
 

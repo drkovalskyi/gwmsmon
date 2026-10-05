@@ -405,6 +405,27 @@ efficiency is a ratio of sums weighted by wall-cpu time, so a window
 holding few core-hours yields a noisy or empty figure rather than a
 wrong one.
 
+**Efficiency over time:** `completion_histogram.json` (view level) and
+`_sites/<site>_histogram.json` carry, alongside `success`/`failure`,
+per-10-min-bucket weights `cpu`, `wall_cpus`, `slot_ok`, `slot_all`
+(seconds, aligned to `timestamps`). The view-level arrays sum real
+sites only, the same scope as the headline efficiency. The
+`efficiency` chart (overview and site pages, next to the completion
+histogram) bins them hourly and plots CPU Eff = Σcpu/Σwall_cpus and
+Proc Eff = Σslot_ok/Σslot_all. Faint lines are 1h bins, bold lines a
+trailing 6h ratio of sums. A bin or window with fewer than 10
+completions is left as a gap. Range is 7d, which is bucket retention.
+
+`/prodview/sites` has Current / CPU Efficiency / Processing Efficiency
+panels with a 7d/30d range (`#CPUEff-30d` etc.). These read the site
+timeseries `CPUEff`/`ProcEff`: the trailing-1h value stored each cycle,
+which becomes hourly means after 3.5d and is kept 30d. Bold lines are a
+trailing mean over 6h (7d range) or 24h (30d range). The timeseries
+holds no job counts, so these panels cannot mask sparse hours. A
+stored 0 is the sparse store's gap marker and is dropped. Hourly
+downsampling averages those markers in, which biases sparse hours low.
+Only prodview stores these keys.
+
 ### 4.6 Job Status Mapping
 
 | JobStatus | Name      | Tracked in job-level views? |

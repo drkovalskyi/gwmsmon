@@ -1,0 +1,90 @@
+"""Completion histograms carry per-bucket efficiency weights so the
+frontend can plot CPU Eff and Proc Eff over time as a ratio of sums.
+View level excludes the no-site bucket (same scope as the headline);
+per-site files carry that site's weights only.
+"""
+
+import configparser
+import json
+import time
+
+from gwmsmon.state import EXIT_CODE_BUCKET, State
+
+
+def _make_cfg(tmp_path):
+    cfg = configparser.ConfigParser()
+    for view in ("prodview", "analysisview", "globalview",
+                 "poolview", "factoryview"):
+        cfg.add_section(view)
+        d = tmp_path / view
+        d.mkdir()
+        cfg.set(view, "basedir", str(d))
+    return cfg
+
+
+def _w(cpu, wall, ok, all_):
+    return {"cpu": cpu, "wall_cpus": wall, "slot_ok": ok, "slot_all": all_}
+
+
+def _seed(state, t1, t2):
+    wf_a = "alice/task_a"
+    wf_b = "bob/task_b"
+    state.exit_codes["analysisview"] = {
+        wf_a: {t1: {"0": 3, "8028": 1}, t2: {"0": 2}},
+        wf_b: {t1: {"0": 4}},
+    }
+    state.exit_codes_by_site["analysisview"] = {
+        wf_a: {"T2_US_MIT": {t1: {"0": 3, "8028": 1}, t2: {"0": 2}}},
+        wf_b: {"T1_US_FNAL": {t1: {"0": 4}},
+               "Unknown": {t1: {"0": 1}}},
+    }
+    state.efficiency_by_site["analysisview"] = {
+        wf_a: {"T2_US_MIT": {t1: _w(300, 400, 300, 400),
+                             t2: _w(100, 200, 200, 200)}},
+        wf_b: {"T1_US_FNAL": {t1: _w(500, 600, 600, 600)},
+               "Unknown": {t1: _w(1, 9000, 0, 9000)}},
+    }
+
+
+def test_view_histogram_eff_arrays(tmp_path):
+    s = State()
+    s.updated = int(time.time())
+    t2 = int(time.time()) // EXIT_CODE_BUCKET * EXIT_CODE_BUCKET - EXIT_CODE_BUCKET
+    t1 = t2 - EXIT_CODE_BUCKET
+    _seed(s, t1, t2)
+    s._flush_one_view(_make_cfg(tmp_path), "analysisview")
+
+    h = json.loads(
+        (tmp_path / "analysisview" / "completion_histogram.json").read_text())
+    assert h["timestamps"] == [t1, t2]
+    assert h["success"] == [7, 2]
+    assert h["failure"] == [1, 0]
+    # Real sites only: MIT + FNAL at t1, MIT at t2. Unknown excluded.
+    assert h["cpu"] == [800, 100]
+    assert h["wall_cpus"] == [1000, 200]
+    assert h["slot_ok"] == [900, 200]
+    assert h["slot_all"] == [1000, 200]
+
+
+def test_site_histogram_eff_arrays(tmp_path):
+    s = State()
+    s.updated = int(time.time())
+    t2 = int(time.time()) // EXIT_CODE_BUCKET * EXIT_CODE_BUCKET - EXIT_CODE_BUCKET
+    t1 = t2 - EXIT_CODE_BUCKET
+    _seed(s, t1, t2)
+    s._flush_one_view(_make_cfg(tmp_path), "analysisview")
+
+    sites = tmp_path / "analysisview" / "_sites"
+    mit = json.loads((sites / "T2_US_MIT_histogram.json").read_text())
+    assert mit["timestamps"] == [t1, t2]
+    assert mit["success"] == [3, 2]
+    assert mit["failure"] == [1, 0]
+    assert mit["cpu"] == [300, 100]
+    assert mit["slot_ok"] == [300, 200]
+    assert mit["slot_all"] == [400, 200]
+    assert mit["bucket_size"] == EXIT_CODE_BUCKET
+    assert mit["updated"] == s.updated
+
+    fnal = json.loads((sites / "T1_US_FNAL_histogram.json").read_text())
+    assert fnal["timestamps"] == [t1]
+    assert fnal["wall_cpus"] == [600]

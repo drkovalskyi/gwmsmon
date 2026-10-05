@@ -2,26 +2,92 @@
 {% block title %}Site Monitor — {{ view_cfg.title }} — gwmsmon{% endblock %}
 {% block content %}
 <h1><a href="/{{ view }}/">{{ view_cfg.title }}</a> / Site Monitor</h1>
+{% set eff_panels = view == 'prodview' %}
+{% if eff_panels %}
+<div class="tab-bar" id="site-panel-bar">
+  <button class="tab-btn active" data-panel="current">Current</button>
+  <button class="tab-btn" data-panel="CPUEff">CPU Efficiency</button>
+  <button class="tab-btn" data-panel="ProcEff">Processing Efficiency</button>
+</div>
+<div class="window-bar" id="site-range-bar" style="display:none">
+  <span class="window-bar-label">Range:</span>
+  <a href="#" class="window-opt window-opt-active" data-range="7d">7d</a>
+  <a href="#" class="window-opt" data-range="30d">30d</a>
+</div>
+{% endif %}
 <input type="text" id="site-filter" placeholder="Filter sites..." style="margin-bottom:12px;padding:6px 10px;width:300px;border:1px solid var(--border);border-radius:4px;background:var(--bg-card);color:var(--text)">
-<div id="site-charts" style="display:flex;flex-wrap:wrap;gap:8px">
+<div id="site-charts" data-panel="current" style="display:flex;flex-wrap:wrap;gap:8px">
 {% for site in site_names %}
 <div class="site-chart-row" data-site="{{ site }}">
   <div style="font-size:12px;font-weight:600;text-align:center;padding:2px 0"><a href="/{{ view }}/site/{{ site }}">{{ site }}</a></div>
-  <div class="chart" data-src="/{{ view }}/tsdata/sites" data-chart-type="site-monitor" data-interval="weekly" data-entity="{{ site }}"></div>
+  <div class="chart site-current" data-src="/{{ view }}/tsdata/sites" data-chart-type="site-monitor" data-interval="weekly" data-entity="{{ site }}"></div>
+  {% if eff_panels %}
+  <div class="chart site-eff" data-src="/{{ view }}/tsdata/sites" data-chart-type="site-eff" data-entity="{{ site }}" data-metric="CPUEff" data-range="7d"></div>
+  {% endif %}
 </div>
 {% endfor %}
 </div>
 <script>
 (function() {
   var filter = document.getElementById('site-filter');
+  var grid = document.getElementById('site-charts');
   var rows = document.querySelectorAll('.site-chart-row');
+  var effCharts = document.querySelectorAll('.site-eff');
+  var panelBar = document.getElementById('site-panel-bar');
+  var rangeBar = document.getElementById('site-range-bar');
+  var state = { panel: 'current', range: '7d' };
+
+  function renderVisibleEff() {
+    if (state.panel === 'current' || !window.gwmsmonRenderSiteEff) return;
+    effCharts.forEach(function(el) { window.gwmsmonRenderSiteEff(el); });
+  }
+
   function apply() {
     var q = filter.value.toLowerCase();
     rows.forEach(function(r) {
       r.style.display = (!q || r.dataset.site.toLowerCase().indexOf(q) !== -1) ? '' : 'none';
     });
+    renderVisibleEff();
   }
   filter.addEventListener('input', apply);
+
+  if (!panelBar) return;
+
+  function setState(panel, range, push) {
+    state.panel = panel;
+    state.range = range;
+    grid.dataset.panel = panel;
+    panelBar.querySelectorAll('.tab-btn').forEach(function(b) {
+      b.classList.toggle('active', b.dataset.panel === panel);
+    });
+    rangeBar.style.display = panel === 'current' ? 'none' : '';
+    rangeBar.querySelectorAll('.window-opt').forEach(function(a) {
+      a.classList.toggle('window-opt-active', a.dataset.range === range);
+    });
+    effCharts.forEach(function(el) {
+      if (panel !== 'current') el.dataset.metric = panel;
+      el.dataset.range = range;
+    });
+    if (push) {
+      history.replaceState(null, '', panel === 'current'
+        ? location.pathname + location.search
+        : '#' + panel + '-' + range);
+    }
+    renderVisibleEff();
+  }
+
+  panelBar.querySelectorAll('.tab-btn').forEach(function(b) {
+    b.addEventListener('click', function() { setState(b.dataset.panel, state.range, true); });
+  });
+  rangeBar.querySelectorAll('.window-opt').forEach(function(a) {
+    a.addEventListener('click', function(e) {
+      e.preventDefault();
+      setState(state.panel, a.dataset.range, true);
+    });
+  });
+
+  var m = /^#(CPUEff|ProcEff)-(7d|30d)$/.exec(location.hash);
+  if (m) setState(m[1], m[2], false);
 })();
 </script>
 {% endblock %}

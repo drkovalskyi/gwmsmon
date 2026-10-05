@@ -40,7 +40,7 @@ if (_tb) _tb.addEventListener('click', toggleTheme);
     return true;
   }
 
-  document.querySelectorAll('.tab-btn').forEach(function(btn) {
+  document.querySelectorAll('.tab-btn[data-tab]').forEach(function(btn) {
     btn.addEventListener('click', function() {
       activateTab(btn.dataset.tab);
       history.replaceState(null, '', '#' + btn.dataset.tab);
@@ -1151,6 +1151,261 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     new uPlot(opts, [timestamps, totalArr, failArr, totalEma, failEma], el);
   }
 
+  var EFF_COLORS = {
+    CPUEff: isDark ? '#64B5F6' : '#1976D2',
+    ProcEff: isDark ? '#81C784' : '#388E3C',
+  };
+  var EFF_LABELS = { CPUEff: 'CPU Eff', ProcEff: 'Proc Eff' };
+  // A bin or window with fewer completions than this is left as a gap.
+  var EFF_MIN_JOBS = 10;
+  var EFF_ROLL_H = 6;
+
+  function fmtPct(v) { return v == null ? '–' : v.toFixed(1) + '%'; }
+
+  function effLabel(el, title, keys) {
+    var label = document.createElement('div');
+    label.style.cssText = 'text-align:center;font-size:11px;font-weight:600;color:' + AXIS_LABEL_STROKE + ';padding:2px 0 0';
+    var html = title;
+    keys.forEach(function(k) {
+      html += ' &nbsp;<span style="color:' + EFF_COLORS[k] + '">●</span> ' + EFF_LABELS[k];
+    });
+    label.innerHTML = html;
+    el.appendChild(label);
+  }
+
+  // rows(idx) -> [[color, label, text], ...]
+  function effTooltipPlugin(rows) {
+    var tip;
+    return {
+      hooks: {
+        init: function(u) {
+          tip = document.createElement('div');
+          tip.className = 'chart-tooltip';
+          tip.style.display = 'none';
+          u.over.appendChild(tip);
+        },
+        setCursor: function(u) {
+          var idx = u.cursor.idx;
+          if (idx == null) { tip.style.display = 'none'; return; }
+          var d = new Date(u.data[0][idx] * 1000);
+          var html = '<b>' + d.toLocaleDateString() + ' ' + ('0'+d.getHours()).slice(-2) + ':00</b>';
+          rows(idx).forEach(function(r) {
+            html += '<br>' + (r[0] ? '<span style="color:' + r[0] + '">●</span> ' : '') + r[1] + ': ' + r[2];
+          });
+          tip.innerHTML = html;
+          tip.style.display = 'block';
+          var left = u.cursor.left + 12;
+          if (left + tip.offsetWidth > u.over.offsetWidth)
+            left = u.cursor.left - tip.offsetWidth - 12;
+          tip.style.left = left + 'px';
+          tip.style.top = '4px';
+        },
+      }
+    };
+  }
+
+  function effPctAxis() {
+    return {
+      scale: 'pct',
+      size: 44,
+      font: '10px sans-serif',
+      stroke: AXIS_LABEL_STROKE,
+      ticks: { size: 0 },
+      splits: function(u, ai, mn, mx) { var o = []; for (var v = 0; v <= mx; v += 25) o.push(v); return o; },
+      values: function(self, ticks) { return ticks.map(function(v) { return v + '%'; }); },
+    };
+  }
+
+  // CPU Eff >100% is possible (more busy threads than provisioned cores).
+  // +5 headroom so a line at the top tick isn't clipped by the frame.
+  function effYMax(arrays) {
+    var m = 100;
+    arrays.forEach(function(a) {
+      for (var i = 0; i < a.length; i++) if (a[i] != null && a[i] > m) m = a[i];
+    });
+    return Math.ceil(m / 25) * 25 + 5;
+  }
+
+  // Efficiency over time from completion-histogram buckets (completion
+  // time attribution): CPU Eff = Σcpu/Σwall_cpus, Proc Eff =
+  // Σslot_ok/Σslot_all. Faint: hourly bins; bold: trailing EFF_ROLL_H
+  // hours. Both are ratios of sums, so they are job-weighted like the
+  // headline numbers.
+  function renderEfficiencyChart(el, data) {
+    var loader = el.querySelector('.chart-loading');
+    if (loader) loader.remove();
+    var ts = data.timestamps;
+    if (!ts || !ts.length || !data.wall_cpus) { el.style.display = 'none'; return; }
+
+    effLabel(el, 'Efficiency (7 Days)', ['CPUEff', 'ProcEff']);
+
+    var H = 3600;
+    var xMax = Math.floor(ts[ts.length - 1] / H) * H + H;
+    var xMin = xMax - 7 * 86400;
+    var n = (xMax - xMin) / H;
+    var jobs = new Float64Array(n), cpu = new Float64Array(n), wall = new Float64Array(n);
+    var ok = new Float64Array(n), all = new Float64Array(n);
+    for (var i = 0; i < ts.length; i++) {
+      var k = Math.floor((ts[i] - xMin) / H);
+      if (k < 0 || k >= n) continue;
+      jobs[k] += (data.success[i] || 0) + (data.failure[i] || 0);
+      cpu[k] += data.cpu[i] || 0;
+      wall[k] += data.wall_cpus[i] || 0;
+      ok[k] += data.slot_ok[i] || 0;
+      all[k] += data.slot_all[i] || 0;
+    }
+
+    function ratio(num, den, nj) {
+      return (nj >= EFF_MIN_JOBS && den > 0) ? 100 * num / den : null;
+    }
+    var times = [], cpuRaw = [], procRaw = [], cpuRoll = [], procRoll = [], jobsRoll = [];
+    var sj = 0, sc = 0, sw = 0, so = 0, sa = 0;
+    for (var k = 0; k < n; k++) {
+      sj += jobs[k]; sc += cpu[k]; sw += wall[k]; so += ok[k]; sa += all[k];
+      if (k >= EFF_ROLL_H) {
+        var d = k - EFF_ROLL_H;
+        sj -= jobs[d]; sc -= cpu[d]; sw -= wall[d]; so -= ok[d]; sa -= all[d];
+      }
+      times.push(xMin + k * H);
+      cpuRaw.push(ratio(cpu[k], wall[k], jobs[k]));
+      procRaw.push(ratio(ok[k], all[k], jobs[k]));
+      cpuRoll.push(ratio(sc, sw, sj));
+      procRoll.push(ratio(so, sa, sj));
+      jobsRoll.push(sj);
+    }
+
+    var cC = EFF_COLORS.CPUEff, pC = EFF_COLORS.ProcEff;
+    var opts = {
+      width: CHART_W,
+      height: HISTOGRAM_H,
+      cursor: { show: true },
+      legend: { show: false },
+      padding: [10, 8, 2, LEFT_PAD],
+      plugins: [effTooltipPlugin(function(i) {
+        return [
+          [cC, 'CPU Eff (' + EFF_ROLL_H + 'h)', fmtPct(cpuRoll[i])],
+          [pC, 'Proc Eff (' + EFF_ROLL_H + 'h)', fmtPct(procRoll[i])],
+          [null, 'Jobs (' + EFF_ROLL_H + 'h)', fmtCount(jobsRoll[i])],
+          [cC + '80', 'CPU Eff (1h)', fmtPct(cpuRaw[i])],
+          [pC + '80', 'Proc Eff (1h)', fmtPct(procRaw[i])],
+          [null, 'Jobs (1h)', fmtCount(jobs[i])],
+        ];
+      })],
+      scales: {
+        x: { min: xMin, max: xMax },
+        pct: { min: 0, max: effYMax([cpuRaw, procRaw]), auto: false },
+      },
+      axes: [
+        { size: XAXIS_H, font: '10px sans-serif', values: fmtDateSplits, stroke: AXIS_STROKE },
+        effPctAxis(),
+      ],
+      series: [
+        {},
+        { scale: 'pct', stroke: cC + '40', width: 1, label: 'CPU Eff (1h)' },
+        { scale: 'pct', stroke: pC + '40', width: 1, label: 'Proc Eff (1h)' },
+        { scale: 'pct', stroke: cC, width: 2, label: 'CPU Eff' },
+        { scale: 'pct', stroke: pC, width: 2, label: 'Proc Eff' },
+      ],
+    };
+    new uPlot(opts, [times, cpuRaw, procRaw, cpuRoll, procRoll], el);
+  }
+
+  // Site efficiency panel (/<view>/sites): one metric over 7d or 30d
+  // from the site timeseries (trailing-1h value per collector cycle,
+  // hourly means past 3.5d). Zeros are the sparse store's gap markers,
+  // not measurements, and are dropped. Faint: hourly means; bold:
+  // trailing mean over `roll` hours (needs a third of them non-empty).
+  // Renders only while visible; the page sets data-metric/data-range
+  // and calls window.gwmsmonRenderSiteEff(el) on change.
+  var SITE_EFF_RANGES = {
+    '7d': { sec: 7 * 86400, roll: 6, title: '7 Days' },
+    '30d': { sec: 30 * 86400, roll: 24, title: '30 Days' },
+  };
+
+  function renderSiteEffChart(el, series) {
+    if (series) el._effSeries = series;
+    var loader = el.querySelector('.chart-loading');
+    if (loader) loader.remove();
+    var s = el._effSeries;
+    if (!s || el.offsetParent === null) return;
+    var metric = el.dataset.metric === 'ProcEff' ? 'ProcEff' : 'CPUEff';
+    var range = SITE_EFF_RANGES[el.dataset.range] ? el.dataset.range : '7d';
+    var key = metric + '|' + range;
+    if (el._effKey === key) return;
+    el._effKey = key;
+    if (el._effPlot) { el._effPlot.destroy(); el._effPlot = null; }
+    el.innerHTML = '';
+
+    var cfg = SITE_EFF_RANGES[range];
+    var H = 3600;
+    var xMax = Math.floor(Date.now() / 1000 / H) * H + H;
+    var xMin = xMax - cfg.sec;
+    var n = cfg.sec / H;
+    var sum = new Float64Array(n), cnt = new Float64Array(n);
+    var pts = s[metric] || { t: [], v: [] };
+    for (var i = 0; i < pts.t.length; i++) {
+      var v = pts.v[i];
+      if (!v) continue;
+      var k = Math.floor((pts.t[i] - xMin) / H);
+      if (k < 0 || k >= n) continue;
+      sum[k] += v;
+      cnt[k]++;
+    }
+    var times = [], raw = [], roll = [];
+    var rs = 0, rc = 0, any = false;
+    var need = Math.ceil(cfg.roll / 3);
+    for (var k = 0; k < n; k++) {
+      var m = cnt[k] ? sum[k] / cnt[k] : null;
+      if (m != null) { rs += m; rc++; any = true; }
+      if (k >= cfg.roll) {
+        var d = k - cfg.roll;
+        if (cnt[d]) { rs -= sum[d] / cnt[d]; rc--; }
+      }
+      times.push(xMin + k * H);
+      raw.push(m);
+      roll.push(rc >= need ? rs / rc : null);
+    }
+
+    effLabel(el, EFF_LABELS[metric] + ' (' + cfg.title + ')', []);
+    if (!any) {
+      var empty = document.createElement('div');
+      empty.className = 'chart-empty';
+      empty.textContent = 'No ' + EFF_LABELS[metric] + ' data';
+      el.appendChild(empty);
+      return;
+    }
+
+    var color = EFF_COLORS[metric];
+    var opts = {
+      width: CHART_W,
+      height: SIMPLE_CHART_H,
+      cursor: { show: true },
+      legend: { show: false },
+      padding: [10, 8, 2, LEFT_PAD],
+      plugins: [effTooltipPlugin(function(i) {
+        return [
+          [color, EFF_LABELS[metric] + ' (' + cfg.roll + 'h)', fmtPct(roll[i])],
+          [color + '80', EFF_LABELS[metric] + ' (1h)', fmtPct(raw[i])],
+        ];
+      })],
+      scales: {
+        x: { min: xMin, max: xMax },
+        pct: { min: 0, max: effYMax([raw]), auto: false },
+      },
+      axes: [
+        { size: XAXIS_H, font: '10px sans-serif', values: fmtDateSplits, stroke: AXIS_STROKE },
+        effPctAxis(),
+      ],
+      series: [
+        {},
+        { scale: 'pct', stroke: color + '40', width: 1, label: '1h' },
+        { scale: 'pct', stroke: color, width: 2, label: cfg.roll + 'h' },
+      ],
+    };
+    el._effPlot = new uPlot(opts, [times, raw, roll], el);
+  }
+  window.gwmsmonRenderSiteEff = renderSiteEffChart;
+
   // Priority block colors — exact old service palette
   // Visual order bottom→top: B0(red), B1(orange), ..., B7(black)
   // Warm→cool palette, colorblind-safe (no green): B0=red → B7=grey
@@ -1755,8 +2010,11 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
       el.innerHTML = '<div class="chart-loading">Loading...</div>';
       if (el.dataset.chartType === 'simple') {
         simpleCharts.push(el);
-      } else if (el.dataset.chartType === 'histogram') {
+      } else if (el.dataset.chartType === 'histogram' ||
+                 el.dataset.chartType === 'efficiency') {
         histogramCharts.push(el);
+      } else if (el.dataset.chartType === 'site-eff') {
+        simpleCharts.push(el); // fetched with the site-monitor data
       } else if (el.dataset.chartType === 'stacked') {
         stackedCharts.push(el);
       } else if (el.dataset.chartType === 'site-monitor') {
@@ -1851,9 +2109,13 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
               groups[s].forEach(function(el) {
                 if (el.dataset.chartType === 'histogram') {
                   if (rawData[s]) renderHistogramChart(el, rawData[s]);
-                } else if (el.dataset.chartType === 'site-monitor') {
+                } else if (el.dataset.chartType === 'efficiency') {
+                  if (rawData[s]) renderEfficiencyChart(el, rawData[s]);
+                } else if (el.dataset.chartType === 'site-monitor' ||
+                           el.dataset.chartType === 'site-eff') {
                   var siteData = rawData[s] && el.dataset.entity ? rawData[s][el.dataset.entity] : allData[s];
-                  if (siteData) renderSiteMonitorChart(el, siteData);
+                  if (siteData && el.dataset.chartType === 'site-eff') renderSiteEffChart(el, siteData);
+                  else if (siteData) renderSiteMonitorChart(el, siteData);
                 } else if (el.dataset.chartType === 'simple') {
                   if (allData[s]) renderSimpleChart(el, allData[s], sharedSimpleYMax);
                 } else if (el.dataset.chartType === 'stacked') {

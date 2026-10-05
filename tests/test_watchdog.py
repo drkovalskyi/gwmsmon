@@ -183,3 +183,33 @@ def test_fork_child_dies_on_sigterm():
             assert os.WTERMSIG(status) == signal.SIGTERM
     finally:
         signal.signal(signal.SIGTERM, old_term)
+
+
+def test_full_ts_flush_reports_progress(tmp_path, monkeypatch):
+    """A full time-series flush (~400k files, ~9.5 min) must call its
+    progress hook as it goes; the collector pings the watchdog from it.
+    Without it, flush_timeseries + flush_exit_code_state exceeded
+    WatchdogSec and the collector restart-looped without ever saving
+    the exit-code state."""
+    import configparser
+
+    from gwmsmon import state as state_mod
+    from gwmsmon.state import State
+
+    monkeypatch.setattr(state_mod, "TS_FLUSH_PROGRESS_EVERY", 2)
+    cfg = configparser.ConfigParser()
+    for view in ("prodview", "analysisview", "globalview",
+                 "poolview", "factoryview"):
+        cfg.add_section(view)
+        d = tmp_path / view
+        d.mkdir()
+        cfg.set(view, "basedir", str(d))
+    s = State()
+    s.timeseries["prodview"] = {
+        f"site:T2_X_{i}": {"Running": {"t": [1], "v": [1]}}
+        for i in range(5)}
+    s._ts_full_flush_needed = True
+    calls = []
+    s.flush_timeseries(cfg, progress=lambda: calls.append(1))
+    assert len(calls) == 2
+    assert len(list((tmp_path / "prodview" / "timeseries").iterdir())) == 5

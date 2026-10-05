@@ -22,7 +22,10 @@ TasksMax=128
 # Watchdog: collector must ping WATCHDOG=1 within this window or
 # systemd restarts the service. Catches Pool.map / Process.join hangs
 # (seen 2026-05-11: 22h silent wedge with workers stuck on futex).
-WatchdogSec=600
+# ~10x the mean cycle (~330s). 600s was tighter than the startup
+# time-series rewrite (~600s) and restart-looped the collector
+# 2026-09-14..10-01 without saving the exit-code state.
+WatchdogSec=3600
 NotifyAccess=main
 # Stop quickly if SIGTERM doesn't get a clean exit — escalate to SIGKILL.
 TimeoutStopSec=30

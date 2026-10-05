@@ -42,6 +42,7 @@ HOURLY_RES_SECONDS = 30 * 86400      # 2592000
 # point outside the plotting range.
 RETENTION_MARGIN_SECONDS = 2 * 86400
 PRUNE_INACTIVE_DAYS = 30
+TS_FLUSH_PROGRESS_EVERY = 1000  # files between flush_timeseries progress calls
 EXIT_CODE_WINDOW = 7 * 86400       # retain 7 days of buckets
 EXIT_CODE_BUCKET = 600              # 10-minute bucket resolution
 EXIT_CODE_WINDOWS = {"1h": 3600, "24h": 86400, "7d": 7 * 86400}
@@ -3252,14 +3253,20 @@ class State:
                     "entries": site_data.get("entries", {}),
                 })
 
-    def flush_timeseries(self, cfg):
+    def flush_timeseries(self, cfg, progress=None):
         """Write time-series JSON files to disk.
 
         Incremental by default: writes only the entities that gained a
         new sample since the last flush (tracked in self._dirty_ts). On
         the first call after restart, and after maintenance() rewrites
         series in place, does a full flush of every entity. Clears the
-        dirty set on success."""
+        dirty set on success.
+
+        progress: optional callable invoked every TS_FLUSH_PROGRESS_EVERY
+        files. The collector passes a watchdog ping: a full flush of
+        ~400k entities takes ~9.5 min, which with no ping in between
+        exceeds WatchdogSec=600 and killed the collector before it saved
+        the exit-code state (restart loop 2026-09 to 2026-10-01)."""
         full = self._ts_full_flush_needed
         n_total = n_written = 0
         for view in ("prodview", "analysisview", "globalview",
@@ -3289,6 +3296,8 @@ class State:
                     "series": series,
                 })
                 n_written += 1
+                if progress and n_written % TS_FLUSH_PROGRESS_EVERY == 0:
+                    progress()
         log.info("flush_timeseries: wrote %d/%d entities (%s)",
                  n_written, n_total, "full" if full else "incremental")
         # Reset state after successful flush.

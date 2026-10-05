@@ -246,8 +246,11 @@ def main():
 
             if cycle % TS_FLUSH_INTERVAL == 0:
                 tp = time.perf_counter()
-                state.flush_timeseries(cfg)
+                state.flush_timeseries(
+                    cfg, progress=lambda c=cycle: _notify_watchdog(
+                        f"cycle {c}: flush_ts in progress"))
                 phase_t["flush_ts"] = time.perf_counter() - tp
+                _notify_watchdog(f"cycle {cycle}: flush_ts written")
                 tp = time.perf_counter()
                 state.flush_exit_code_state(cfg)
                 phase_t["flush_ec_state"] = time.perf_counter() - tp

@@ -113,7 +113,16 @@ HISTORY_PROJECTION = [
     "ChirpCMSSWElapsed",
     "ChirpCMSSWEvents",
     "ChirpCMSSWDone",
+    # Job-id history watermark (see query_history_parallel)
+    "ClusterId",
+    "ProcId",
 ]
+
+# Upper bound on history records read per schedd per cycle. A job-id
+# watermark normally stops the scan after a few hundred records; the
+# cap only matters if that record is gone (history wiped), when the
+# scan would otherwise read the schedd's entire history.
+HISTORY_MATCH_CAP = 200000
 
 
 def get_schedds(pool, extra_collectors=None):
@@ -376,13 +385,40 @@ def query_schedd_history(schedd_ad, since_time, projection=None):
     return jobs
 
 
-def _worker_query_history(name, my_address, stype, since_time, projection):
+def _history_since(watermark):
+    """(since, match) arguments for schedd.history() from a watermark.
+
+    A "cluster.proc" string is the newest record read last cycle:
+    history returns exactly the records written after it, whatever
+    their CompletionDate. A number is a timestamp (bootstrap, or a
+    watermark saved before job-id watermarks): stop at the first record
+    with an older CompletionDate.
+    """
+    if isinstance(watermark, str):
+        return watermark, HISTORY_MATCH_CAP
+    return "CompletionDate < {}".format(int(watermark)), -1
+
+
+def _next_watermark(watermark, newest, now):
+    """Watermark for the next cycle after a successful history read.
+
+    newest: job id of the newest record read this cycle, or None.
+    """
+    if newest:
+        return newest
+    if isinstance(watermark, str):
+        return watermark  # nothing written since that record
+    return now
+
+
+def _worker_query_history(name, my_address, stype, watermark, projection):
     """Run in subprocess: schedd.history() query, convert to dicts, tag.
 
     Same pattern as _worker_query_schedd. Builds a synthetic schedd ad
-    from name + MyAddress, queries history with the since-watermark
-    stop condition, converts every ad to a plain Python dict, tags with
-    schedd/_schedd_type, and returns. malloc_trim releases freed pages
+    from name + MyAddress, queries history back to the watermark (see
+    _history_since), converts every ad to a plain Python dict, tags with
+    schedd/_schedd_type, and returns them with the job id of the newest
+    record (None if there were none). malloc_trim releases freed pages
     so worker RSS doesn't accumulate across the cycle's tasks.
     """
     _reset_worker_signals()
@@ -390,21 +426,33 @@ def _worker_query_history(name, my_address, stype, since_time, projection):
     ad["MyAddress"] = my_address
     ad["Name"] = name
     schedd = htcondor.Schedd(ad)
-    since_expr = "CompletionDate < {}".format(int(since_time))
+    since, match = _history_since(watermark)
     jobs = []
     for a in schedd.history(
         constraint="true",
         projection=projection,
-        match=-1,
-        since=since_expr,
+        match=match,
+        since=since,
     ):
         d = convert_ad(a, projection)
         d["_schedd"] = name
         d["_schedd_type"] = stype
         jobs.append(d)
+    newest = None
+    if jobs and "ClusterId" in jobs[0] and "ProcId" in jobs[0]:
+        newest = "{}.{}".format(jobs[0]["ClusterId"], jobs[0]["ProcId"])
+    elif not isinstance(watermark, str):
+        # Timestamp bootstrap that read nothing: on a CRAB schedd the
+        # newest record is already older than the timestamp, so the
+        # scan stops at once and would never yield a job id to switch
+        # to. Take the newest record's id directly.
+        for a in schedd.history(constraint="true",
+                                projection=["ClusterId", "ProcId"],
+                                match=1):
+            newest = "{}.{}".format(int(a["ClusterId"]), int(a["ProcId"]))
     gc.collect()
     _worker_malloc_trim()
-    return jobs, name
+    return jobs, name, newest
 
 
 def query_history_parallel(schedd_info, watermarks, default_since=300,
@@ -412,11 +460,18 @@ def query_history_parallel(schedd_info, watermarks, default_since=300,
     """Query all schedds history in parallel processes.
 
     schedd_info: list of (schedd_ad, schedd_name, schedd_type, health)
-    watermarks: dict of {schedd_name: last_query_timestamp}
+    watermarks: dict of {schedd_name: newest job id read ("cluster.proc")
+        or a timestamp}
     default_since: seconds back from now for schedds with no watermark
 
     Returns (history_jobs, new_watermarks).
     Failed schedd queries keep their old watermark.
+
+    The watermark is the newest history record read, not a time.
+    History is stored in the order jobs leave the queue, and CRAB jobs
+    leave it ~1h after CompletionDate. A CompletionDate stop condition
+    therefore ended the scan at the first late record: 32 of 3262
+    completions in an hour on crab3@vocms0121 (2026-10-06).
     """
     if projection is None:
         projection = HISTORY_PROJECTION
@@ -437,18 +492,22 @@ def query_history_parallel(schedd_info, watermarks, default_since=300,
                             name)
                 failed.append(name)
                 continue
-            since_time = watermarks.get(name, now - default_since)
+            watermark = watermarks.get(name, now - default_since)
             f = pool.submit(_worker_query_history,
-                            name, my_addr, stype, since_time, projection)
-            futures[f] = name
+                            name, my_addr, stype, watermark, projection)
+            futures[f] = (name, watermark)
 
         for f in as_completed(futures):
-            name = futures[f]
+            name, watermark = futures[f]
             try:
-                jobs, _name = f.result()
+                jobs, _name, newest = f.result()
+                if isinstance(watermark, str) and len(jobs) >= HISTORY_MATCH_CAP:
+                    log.warning("history watermark %s not found on %s: read "
+                                "capped at %d records, some may be counted "
+                                "twice", watermark, name, HISTORY_MATCH_CAP)
                 all_jobs.extend(jobs)
                 del jobs
-                new_watermarks[name] = now
+                new_watermarks[name] = _next_watermark(watermark, newest, now)
             except Exception:
                 log.warning("failed to query history for schedd %s, skipping",
                             name, exc_info=True)

@@ -298,13 +298,27 @@ than the cutoff. This makes incremental queries fast:
 
 **Collection pattern:**
 
-1. Track a `last_query_time` watermark per schedd
-2. Each cycle, query `schedd.history()` with
-   `since=CompletionDate < last_query_time`
+1. Track a watermark per schedd: the job id (`"cluster.proc"`) of the
+   newest history record read
+2. Each cycle, query `schedd.history()` with `since=<that job id>`,
+   which returns exactly the records written after it
+   (`match=HISTORY_MATCH_CAP` bounds the read if the record is gone)
 3. Projection: `ExitCode`, `ExitBySignal`, `Chirp_WMCore_cmsRun_ExitCode`,
-   `Chirp_CRAB3_Job_ExitCode`, workflow/task identifiers, `CompletionDate`
+   `Chirp_CRAB3_Job_ExitCode`, workflow/task identifiers, `CompletionDate`,
+   `ClusterId`, `ProcId`
 4. Aggregate into rolling exit code counters per workflow/task
-5. Update watermark to current time
+   (bucketed by `CompletionDate`)
+5. Update the watermark to the newest record's job id
+
+The watermark must not be a time. History is written in the order jobs
+leave the queue, not the order they complete, and CRAB jobs leave the
+queue ~1h after `CompletionDate`. A `since=CompletionDate <
+last_query_time` stop condition ends the scan at the first late record.
+On crab3@vocms0121 that caught 32 of the 3262 completions in an hour
+(2026-10-06), so analysis showed ~1% of its completions. Production
+schedds were barely affected (10882 of 10893). A schedd with no
+watermark, or a timestamp saved by an older collector, bootstraps with
+the `CompletionDate` form once.
 
 This runs alongside the live job queries in the same collection cycle,
 adding ~3s sequential (~1s parallel) — negligible overhead.

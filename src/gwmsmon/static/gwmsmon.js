@@ -542,6 +542,41 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
   var RIGHT_AXIS_SIZE = 58;
   var RIGHT_LABEL_OFFSET = 48;
 
+  // Charts take their container's width (capped at CHART_W), so a
+  // .graphs-row can shrink its charts instead of wrapping them. Each
+  // plot is tracked on its .chart element; a ResizeObserver refits
+  // them when the element's width changes (window resize, or a hidden
+  // tab pane becoming visible).
+  var resizeObs = window.ResizeObserver ? new ResizeObserver(function(entries) {
+    entries.forEach(function(e) { fitPlots(e.target); });
+  }) : null;
+
+  function chartW(el) {
+    var w = el.clientWidth;
+    return w > 0 ? Math.min(w, CHART_W) : CHART_W;
+  }
+
+  function fitPlots(el) {
+    var w = chartW(el);
+    el._plots = el._plots.filter(function(u) { return u.root.isConnected; });
+    el._plots.forEach(function(u) {
+      if (u.width !== w) u.setSize({ width: w, height: u.height });
+    });
+  }
+
+  // target: where uPlot mounts; el: the .chart element it sizes to
+  function mkPlot(opts, data, target, el) {
+    el = el || target;
+    opts.width = chartW(el);
+    var u = new uPlot(opts, data, target);
+    if (!el._plots) {
+      el._plots = [];
+      if (resizeObs) resizeObs.observe(el);
+    }
+    el._plots.push(u);
+    return u;
+  }
+
   var PANELS = [
     { label: 'Running', cpusKey: 'CpusInUse', jobsKey: 'Running' },
     { label: 'Pending', cpusKey: 'CpusPending', jobsKey: 'MatchingIdle' },
@@ -946,7 +981,6 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     });
 
     var opts = {
-      width: CHART_W,
       height: SIMPLE_CHART_H,
       cursor: { show: true },
       legend: { show: false },
@@ -971,7 +1005,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
       series: uSeries,
     };
 
-    new uPlot(opts, dataArrays, el);
+    mkPlot(opts, dataArrays, el);
   }
 
   // Status metric chart: single line per metric with tier-based interval
@@ -1025,7 +1059,6 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     var xFmt = tier === '1y' ? fmtDateSplits : (tier === '7d' ? fmtDateSplits : fmtTimeSplits);
 
     var opts = {
-      width: CHART_W,
       height: SIMPLE_CHART_H,
       cursor: { show: true },
       legend: { show: false },
@@ -1059,7 +1092,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
       ],
     };
 
-    new uPlot(opts, [timestamps, values], el);
+    mkPlot(opts, [timestamps, values], el);
   }
 
   // Histogram height matches dual-panel total: PANEL_TOP_H + GAP_H + PANEL_BOT_H
@@ -1113,7 +1146,6 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     var xMin = xMax - 7 * 86400;
 
     var opts = {
-      width: CHART_W,
       height: HISTOGRAM_H,
       cursor: { show: true },
       legend: { show: false },
@@ -1148,7 +1180,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
       ],
     };
 
-    new uPlot(opts, [timestamps, totalArr, failArr, totalEma, failEma], el);
+    mkPlot(opts, [timestamps, totalArr, failArr, totalEma, failEma], el);
   }
 
   var EFF_COLORS = {
@@ -1276,7 +1308,6 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
 
     var cC = EFF_COLORS.CPUEff, pC = EFF_COLORS.ProcEff;
     var opts = {
-      width: CHART_W,
       height: HISTOGRAM_H,
       cursor: { show: true },
       legend: { show: false },
@@ -1307,7 +1338,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
         { scale: 'pct', stroke: pC, width: 2, label: 'Proc Eff' },
       ],
     };
-    new uPlot(opts, [times, cpuRaw, procRaw, cpuRoll, procRoll], el);
+    mkPlot(opts, [times, cpuRaw, procRaw, cpuRoll, procRoll], el);
   }
 
   // Site efficiency panel (/<view>/sites): one metric over 7d or 30d
@@ -1377,7 +1408,6 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
 
     var color = EFF_COLORS[metric];
     var opts = {
-      width: CHART_W,
       height: SIMPLE_CHART_H,
       cursor: { show: true },
       legend: { show: false },
@@ -1402,7 +1432,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
         { scale: 'pct', stroke: color, width: 2, label: cfg.roll + 'h' },
       ],
     };
-    el._effPlot = new uPlot(opts, [times, raw, roll], el);
+    el._effPlot = mkPlot(opts, [times, raw, roll], el);
   }
   window.gwmsmonRenderSiteEff = renderSiteEffChart;
 
@@ -1556,7 +1586,6 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     }
 
     var opts = {
-      width: CHART_W,
       height: SIMPLE_CHART_H,
       cursor: { show: true },
       legend: { show: false },
@@ -1583,12 +1612,12 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
 
     var chartWrap = document.createElement('div');
     el.appendChild(chartWrap);
-    var chart = new uPlot(opts, initial.data, chartWrap);
+    var chart = mkPlot(opts, initial.data, chartWrap, el);
 
     function rebuildChart(rebuilt) {
       chart.destroy();
       opts.scales.y.max = rebuilt.yMax;
-      chart = new uPlot(opts, rebuilt.data, chartWrap);
+      chart = mkPlot(opts, rebuilt.data, chartWrap, el);
     }
 
     // Click-to-isolate legend
@@ -1741,7 +1770,6 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     }
 
     var opts = {
-      width: CHART_W,
       height: SIMPLE_CHART_H,
       cursor: { show: true },
       legend: { show: false },
@@ -1787,7 +1815,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
       ],
     };
 
-    new uPlot(opts, aligned.data, el);
+    mkPlot(opts, aligned.data, el);
   }
 
   // Fairshare stacked chart: accounting group CPU usage over 7 days
@@ -1930,7 +1958,6 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     }
 
     var opts = {
-      width: CHART_W,
       height: SIMPLE_CHART_H,
       cursor: { show: true },
       legend: { show: false },
@@ -1958,12 +1985,12 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     // Chart container for destroy/recreate
     var chartWrap = document.createElement('div');
     el.appendChild(chartWrap);
-    var chart = new uPlot(opts, initial.data, chartWrap);
+    var chart = mkPlot(opts, initial.data, chartWrap, el);
 
     function rebuildChart(rebuilt) {
       chart.destroy();
       opts.scales.y.max = rebuilt.yMax;
-      chart = new uPlot(opts, rebuilt.data, chartWrap);
+      chart = mkPlot(opts, rebuilt.data, chartWrap, el);
     }
 
     // Click-to-isolate legend
@@ -2179,7 +2206,6 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
       var cpusYMax = sharedCpusYMax[panel.cpusKey];
 
       var opts = {
-        width: CHART_W,
         height: isBottom ? PANEL_BOT_H : PANEL_TOP_H,
         cursor: { show: true },
         legend: { show: false },
@@ -2239,7 +2265,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
         ],
       };
 
-      new uPlot(opts, [timestamps, cpusArr, ratioArr], el);
+      mkPlot(opts, [timestamps, cpusArr, ratioArr], el);
     });
   }
 

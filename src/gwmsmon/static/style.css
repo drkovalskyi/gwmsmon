@@ -236,6 +236,13 @@ details.section:not([open]) > summary h2::before {
   overflow: hidden;
 }
 
+/* In a row, charts shrink (down to 200px) before the row wraps. */
+.graphs-row > .chart {
+  flex: 1 1 0;
+  min-width: 200px;
+  max-width: 373px;
+}
+
 .chart-loading {
   position: absolute;
   inset: 0;

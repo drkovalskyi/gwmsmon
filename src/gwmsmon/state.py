@@ -1853,15 +1853,19 @@ class State:
                             owner_hist[ts]["success"] += cnt
                         else:
                             owner_hist[ts]["failure"] += cnt
-            hist_ts = sorted(owner_hist.keys())
+            owner_eff = {}
+            for wf in owner_wfs:
+                for ts, b in eff_view.get(wf, {}).items():
+                    acc = owner_eff.get(ts)
+                    if acc is None:
+                        acc = owner_eff[ts] = dict.fromkeys(EFF_KEYS, 0)
+                    for k in EFF_KEYS:
+                        acc[k] += b.get(k, 0)
+            payload = _histogram_payload(owner_hist, owner_eff)
+            payload["updated"] = self.updated
             _atomic_json(
-                os.path.join(owner_dir, "completion_histogram.json"), {
-                "updated": self.updated,
-                "bucket_size": EXIT_CODE_BUCKET,
-                "timestamps": hist_ts,
-                "success": [owner_hist[t]["success"] for t in hist_ts],
-                "failure": [owner_hist[t]["failure"] for t in hist_ts],
-            })
+                os.path.join(owner_dir, "completion_histogram.json"),
+                payload)
 
     def flush_exit_codes(self, cfg):
         """Write exit code JSON files for each view, in parallel.
@@ -2129,15 +2133,11 @@ class State:
                             wf_hist[ts]["success"] += cnt
                         else:
                             wf_hist[ts]["failure"] += cnt
-                hist_ts = sorted(wf_hist.keys())
+                payload = _histogram_payload(wf_hist, wf_eff_buckets)
+                payload["updated"] = self.updated
                 _atomic_json(
-                    os.path.join(wf_dir, "completion_histogram.json"), {
-                    "updated": self.updated,
-                    "bucket_size": EXIT_CODE_BUCKET,
-                    "timestamps": hist_ts,
-                    "success": [wf_hist[t]["success"] for t in hist_ts],
-                    "failure": [wf_hist[t]["failure"] for t in hist_ts],
-                })
+                    os.path.join(wf_dir, "completion_histogram.json"),
+                    payload)
                 wf_written += 1
 
             _ts["per_wf_loop"] = _t.perf_counter() - _t0; _t0 = _t.perf_counter()

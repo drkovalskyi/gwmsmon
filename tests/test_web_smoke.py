@@ -108,6 +108,14 @@ def test_sites_page_eff_panels(client, view, has_eff):
     assert 'data-chart-type="site-monitor"' in html
 
 
+def test_request_page_has_efficiency_chart(client):
+    rv = client.get("/prodview/request/ReReco-2024")
+    assert rv.status_code == 200
+    html = rv.get_data(as_text=True)
+    assert ('/prodview/json/ReReco-2024/completion_histogram.json" '
+            'data-chart-type="efficiency"') in html
+
+
 def test_status_page_renders(client):
     rv = client.get("/status")
     assert rv.status_code == 200

@@ -432,9 +432,9 @@ efficiency chart: buckets are keyed by request and site, not subtask.
 The `efficiency` chart (overview, request and site pages, next to the
 completion histogram) bins them hourly and plots CPU Eff =
 Σcpu/Σwall_cpus and Proc Eff = Σslot_ok/Σslot_all. Faint lines are 1h
-bins, bold lines a trailing 6h ratio of sums. A bin or window with
-fewer than 10 completions is left as a gap. Range is 7d, which is
-bucket retention.
+bins, bold lines a trailing 6h ratio of sums. An hourly bin with fewer
+than 10 completions, or a 6h window with fewer than 30, is left as a
+gap. Range is 7d, which is bucket retention.
 
 `/prodview/sites` has Current / CPU Efficiency / Processing Efficiency
 panels with a 7d/30d range (`#CPUEff-30d` etc.). These read the site

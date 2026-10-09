@@ -1188,8 +1188,12 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     ProcEff: isDark ? '#81C784' : '#388E3C',
   };
   var EFF_LABELS = { CPUEff: 'CPU Eff', ProcEff: 'Proc Eff' };
-  // A bin or window with fewer completions than this is left as a gap.
+  // An hourly bin with fewer completions than EFF_MIN_JOBS, or a
+  // trailing window with fewer than EFF_MIN_JOBS_ROLL, is left as a gap.
+  // At 10 per window an almost idle site (1-2 running jobs, a handful of
+  // completions an hour) drew the 6h line in short flickering pieces.
   var EFF_MIN_JOBS = 10;
+  var EFF_MIN_JOBS_ROLL = 30;
   var EFF_ROLL_H = 6;
 
   function fmtPct(v) { return v == null ? '–' : v.toFixed(1) + '%'; }
@@ -1287,8 +1291,8 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
       all[k] += data.slot_all[i] || 0;
     }
 
-    function ratio(num, den, nj) {
-      return (nj >= EFF_MIN_JOBS && den > 0) ? 100 * num / den : null;
+    function ratio(num, den, nj, minJobs) {
+      return (nj >= minJobs && den > 0) ? 100 * num / den : null;
     }
     var times = [], cpuRaw = [], procRaw = [], cpuRoll = [], procRoll = [], jobsRoll = [];
     var sj = 0, sc = 0, sw = 0, so = 0, sa = 0;
@@ -1299,10 +1303,10 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
         sj -= jobs[d]; sc -= cpu[d]; sw -= wall[d]; so -= ok[d]; sa -= all[d];
       }
       times.push(xMin + k * H);
-      cpuRaw.push(ratio(cpu[k], wall[k], jobs[k]));
-      procRaw.push(ratio(ok[k], all[k], jobs[k]));
-      cpuRoll.push(ratio(sc, sw, sj));
-      procRoll.push(ratio(so, sa, sj));
+      cpuRaw.push(ratio(cpu[k], wall[k], jobs[k], EFF_MIN_JOBS));
+      procRaw.push(ratio(ok[k], all[k], jobs[k], EFF_MIN_JOBS));
+      cpuRoll.push(ratio(sc, sw, sj, EFF_MIN_JOBS_ROLL));
+      procRoll.push(ratio(so, sa, sj, EFF_MIN_JOBS_ROLL));
       jobsRoll.push(sj);
     }
 

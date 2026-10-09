@@ -1681,10 +1681,36 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     var pctKeys = ['FailureRate', 'CPUEff', 'ProcEff'];
     var allKeys = cpusKeys.concat(pctKeys);
 
-    var aligned = buildAligned(series, allKeys, xMin);
+    // A stored 0 in a rate series is the sparse store's gap marker (an
+    // opening/closing 0 around a silent stretch), not a measurement.
+    // Drop them so the lines start at the first real sample instead of
+    // ramping up from 0, and don't dip to 0 around gaps.
+    var clean = {};
+    Object.keys(series).forEach(function(k) { clean[k] = series[k]; });
+    pctKeys.forEach(function(k) {
+      var p = series[k];
+      if (!p) return;
+      var t = [], v = [];
+      for (var i = 0; i < p.t.length; i++) {
+        if (p.v[i]) { t.push(p.t[i]); v.push(p.v[i]); }
+      }
+      clean[k] = { t: t, v: v };
+    });
+
+    var aligned = buildAligned(clean, allKeys, xMin);
     if (!aligned) { el.style.display = 'none'; return; }
     aligned = downsampleAligned(aligned, 3600);
+    var leftPad = aligned.data[0][0] > xMin;
     extendToEdges(aligned, xMin, xMax);
+    // extendToEdges pads the left edge with 0 for a series with no
+    // earlier sample: right for CPU counts, wrong for a rate. Leave
+    // the rate lines to start at their first point.
+    if (leftPad) {
+      pctKeys.forEach(function(k, j) {
+        if (aligned.lastBefore[cpusKeys.length + j] == null)
+          aligned.data[cpusKeys.length + 1 + j][0] = NaN;
+      });
+    }
 
     // Stack: other(bottom) + analysis + production + tier0(top)
     // Data order: [ts, Tier0, Prod, Ana, Other, FailRate, CPUEff, ProcEff]

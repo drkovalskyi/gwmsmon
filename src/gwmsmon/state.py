@@ -49,6 +49,10 @@ PRUNE_INACTIVE_DAYS = 30
 TS_FLUSH_PROGRESS_EVERY = 1000  # files between flush_timeseries progress calls
 EXIT_CODE_WINDOW = 7 * 86400       # retain 7 days of buckets
 EXIT_CODE_BUCKET = 600              # 10-minute bucket resolution
+# How long to remember a completion counted from the queue, so its
+# history record is skipped when the job leaves the queue. Tier-0
+# schedds keep completed jobs 10 days.
+QUEUE_COMPLETED_KEEP = 14 * 86400
 EXIT_CODE_WINDOWS = {"3h": 3 * 3600, "24h": 86400, "7d": 7 * 86400}
 # Exit-code state for restart recovery, in the globalview basedir.
 # Pickled: the JSON dump of ~1.3M workflow buckets took ~260s per
@@ -220,6 +224,11 @@ def eos_log_dir(request_name):
         if request_name.startswith(prefix):
             return f"{EOS_LOG_BASE}/{subdir}"
     return f"{EOS_LOG_BASE}/PRODUCTION"
+
+
+def _job_id(job):
+    """"cluster.proc" of a queue or history job record."""
+    return "{}.{}".format(job.get("ClusterId"), job.get("ProcId"))
 
 
 def _ensure(d, *keys):
@@ -565,12 +574,21 @@ class State:
         self.efficiency_by_site = {} # {view: {wf: {site: {ts: {cpu, wall_cpus, slot_ok, slot_all}}}}}
         self.efficiency_lifetime = {} # {wf: {cpu, wall_cpus, slot_ok, slot_all}}
         self.history_watermarks = {} # {schedd_name: timestamp}
+        # Completions counted while still in the queue (JobStatus 4):
+        # {schedd: {"cluster.proc": CompletionDate}}. Their history
+        # records are skipped. Saved with the watermarks.
+        self.queue_completed = {}
         # Per-view set of workflows touched since last flush_exit_codes.
         # Empty after a successful flush. Used to skip rewriting per-wf
         # JSON files for workflows that didn't gain completions and whose
         # window cutoffs haven't shifted.
         self._dirty_wfs = {v: set() for v in
                            ("prodview", "analysisview", "globalview")}
+        # Per-view workflows whose last bucket was pruned since the last
+        # flush_exit_codes; their per-workflow files are deleted so the
+        # pages stop showing counts from outside the window.
+        self._dead_wfs = {v: set() for v in
+                          ("prodview", "analysisview", "globalview")}
         # now_site at the previous flush. When unchanged across cycles,
         # window cutoffs are identical and only dirty wfs need rewrite.
         self._last_flush_now_site = 0
@@ -1294,8 +1312,13 @@ class State:
 
     # --- Step 9: Exit code collection ---
 
-    def update_exit_codes(self, history_jobs):
+    def update_exit_codes(self, history_jobs, queue_jobs=()):
         """Aggregate exit codes from recently completed jobs.
+
+        history_jobs: new schedd history records. queue_jobs: completed
+        jobs still in the queue (JobStatus 4), returned every cycle until
+        they leave it. Each job is counted once: from the queue the first
+        time it is seen there, else from history.
 
         Routes each completed job to the appropriate view(s) using the
         same logic as live job routing. Accumulates into minute-bucketed
@@ -1309,9 +1332,25 @@ class State:
         - globalview: WMAgent jobs as prodview; others best Chirp code,
           then ExitBySignal as SIG:N, then ExitCode
         """
+        fresh = []
+        for job in queue_jobs:
+            seen = self.queue_completed.setdefault(
+                job.get("_schedd", "unknown"), {})
+            jid = _job_id(job)
+            if jid not in seen:
+                seen[jid] = job.get("CompletionDate") or 0
+                fresh.append(job)
+        n_queue = len(fresh)
+        for job in history_jobs:
+            seen = self.queue_completed.get(job.get("_schedd", "unknown"))
+            if seen and seen.pop(_job_id(job), None) is not None:
+                continue  # counted while it was in the queue
+            fresh.append(job)
+        self._expire_queue_completed()
+
         count = 0
         errors = 0
-        for job in history_jobs:
+        for job in fresh:
           try:
             # Only vanilla-universe payload jobs (mirrors the live-job
             # gate at universe != 5). Scheduler-universe (7) DAGMan
@@ -1480,7 +1519,18 @@ class State:
         self._prune_exit_detail_window()
         if errors:
             log.warning("skipped %d bad exit code records", errors)
-        log.info("processed %d exit code records", count)
+        log.info("processed %d exit code records (%d new from queue, "
+                 "%d from history)", count, n_queue, len(fresh) - n_queue)
+
+    def _expire_queue_completed(self):
+        """Forget queue-counted jobs too old to still be in a queue."""
+        cutoff = int(time.time()) - QUEUE_COMPLETED_KEEP
+        for schedd in list(self.queue_completed):
+            seen = self.queue_completed[schedd]
+            for jid in [j for j, ts in seen.items() if ts < cutoff]:
+                del seen[jid]
+            if not seen:
+                del self.queue_completed[schedd]
 
     def _add_exit_detail(self, view, code, minute, workflow, site, user):
         """Track per-code breakdown by workflow, site, and user."""
@@ -1575,6 +1625,7 @@ class State:
                     dead_wfs.append(wf)
             for wf in dead_wfs:
                 del workflows[wf]
+            self._dead_wfs.setdefault(view, set()).update(dead_wfs)
         # Prune per-subtask exit code buckets (prodview)
         dead_reqs = []
         for req, subtasks in self.exit_codes_by_subtask.items():
@@ -1936,6 +1987,8 @@ class State:
         self._last_flush_now_site = flush_now_site
         for v in self._dirty_wfs:
             self._dirty_wfs[v].clear()
+        for v in self._dead_wfs:
+            self._dead_wfs[v].clear()
 
     def _flush_one_view(self, cfg, target_view):
         """Per-view body of flush_exit_codes. Called either directly or
@@ -2180,6 +2233,20 @@ class State:
                     os.path.join(wf_dir, "completion_histogram.json"),
                     payload)
                 wf_written += 1
+
+            # Workflows whose last bucket was pruned: delete their files
+            # rather than leave their last counts up. Globalview owner
+            # roll-ups go once the owner has no workflow left.
+            dead = {wf for wf in self._dead_wfs.get(view, ())
+                    if wf not in flat and _safe_name(wf)}
+            for wf in dead:
+                _remove_exit_code_files(
+                    os.path.join(basedir, wf.replace("/", os.sep)))
+            if view == "globalview":
+                live_owners = {wf.split("/", 1)[0] for wf in flat}
+                for owner in {wf.split("/", 1)[0] for wf in dead}:
+                    if owner not in live_owners:
+                        _remove_exit_code_files(os.path.join(basedir, owner))
 
             _ts["per_wf_loop"] = _t.perf_counter() - _t0; _t0 = _t.perf_counter()
             log.info("per_wf %s: n=%d written=%d full=%s",
@@ -2609,6 +2676,7 @@ class State:
             return
         _atomic_pickle(os.path.join(basedir, EXIT_CODE_STATE_FILE), {
             "watermarks": self.history_watermarks,
+            "queue_completed": self.queue_completed,
             "exit_codes": self.exit_codes,
             "exit_code_detail": self.exit_code_detail,
             "exit_codes_by_site": self.exit_codes_by_site,
@@ -2631,6 +2699,7 @@ class State:
                 with open(path, "rb") as f:
                     data = pickle.load(f)
                 self.history_watermarks = data.get("watermarks", {})
+                self.queue_completed = data.get("queue_completed", {})
                 self.exit_codes = data.get("exit_codes", {})
                 self.exit_code_detail = data.get("exit_code_detail", {})
                 self.exit_codes_by_site = data.get("exit_codes_by_site", {})
@@ -3450,8 +3519,16 @@ class State:
         self.restore_exit_code_state(cfg)
 
     def prune_dirs(self, cfg):
-        """Remove workflow/request directories inactive for 30+ days."""
+        """Remove workflow/request directories inactive for 30+ days,
+        and per-workflow exit-code files older than the window."""
         cutoff = time.time() - PRUNE_INACTIVE_DAYS * 86400
+        # Exit-code files not rewritten within the window hold only
+        # counts from outside it: workflows that ended before
+        # _dead_wfs existed or while the collector was down (~320K
+        # files, 2026-10-29). Live workflows' files are rewritten at
+        # least when the 24h edge and the 7d prune pass their buckets.
+        stale = time.time() - EXIT_CODE_WINDOW - 3600
+        n_stale = 0
         for view in ("prodview", "analysisview", "globalview"):
             basedir = cfg.get(view, "basedir")
             if not os.path.isdir(basedir):
@@ -3466,6 +3543,45 @@ class State:
                     log.info("pruning inactive dir: %s", entry.path)
                     import shutil
                     shutil.rmtree(entry.path, ignore_errors=True)
+                    continue
+                if entry.name.startswith("_"):
+                    continue  # _exitcodes, _sites: per-code/site files
+                # <user>/<task>/ and <owner>/<task>/, then <wf>/
+                # (prodview) or <owner>/ (globalview roll-up); the
+                # directory itself last, as emptying it removes it.
+                try:
+                    subdirs = [e.path for e in os.scandir(entry.path)
+                               if e.is_dir()]
+                except FileNotFoundError:
+                    continue
+                for path in subdirs + [entry.path]:
+                    n_stale += _remove_exit_code_files(path, stale)
+        if n_stale:
+            log.info("removed %d stale exit-code files", n_stale)
+
+
+def _remove_exit_code_files(dirpath, older_than=None):
+    """Delete a workflow directory's exit_codes.json and
+    completion_histogram.json (only files last written before
+    `older_than`, if given), then the directory if that emptied it.
+    Returns the number of files removed."""
+    n = 0
+    for name in ("exit_codes.json", "completion_histogram.json"):
+        path = os.path.join(dirpath, name)
+        try:
+            if (older_than is not None
+                    and os.stat(path).st_mtime >= older_than):
+                continue
+            os.remove(path)
+            n += 1
+        except FileNotFoundError:
+            pass
+    if n:
+        try:
+            os.rmdir(dirpath)
+        except OSError:
+            pass  # other files left (live snapshot, task dirs)
+    return n
 
 
 def _downsample_hourly(t_arr, v_arr):

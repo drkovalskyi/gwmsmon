@@ -456,8 +456,38 @@ def _worker_query_history(name, my_address, stype, watermark, projection):
     return jobs, name, newest
 
 
+def _worker_query_completed(name, my_address, stype, projection, since):
+    """Run in subprocess: completed jobs (JobStatus 4) still in the queue.
+
+    A job reaches history only when it leaves the queue. CRAB schedds
+    keep completed jobs ~1-2h, Tier-0 schedds 10 days (LeaveJobInQueue),
+    so history alone counts them late or, past the 7d window, never.
+    Returns (jobs completed at or after `since`, name), tagged like
+    history records.
+    """
+    _reset_worker_signals()
+    ad = classad.ClassAd()
+    ad["MyAddress"] = my_address
+    ad["Name"] = name
+    schedd = htcondor.Schedd(ad)
+    jobs = []
+    for a in schedd.query(
+        constraint="JobStatus == 4 && CompletionDate >= {}".format(
+            int(since)),
+        projection=projection,
+    ):
+        d = convert_ad(a, projection)
+        d["_schedd"] = name
+        d["_schedd_type"] = stype
+        jobs.append(d)
+    gc.collect()
+    _worker_malloc_trim()
+    return jobs, name
+
+
 def query_history_parallel(schedd_info, watermarks, default_since=300,
-                           projection=None, max_workers=8):
+                           projection=None, max_workers=8,
+                           completed_since=None):
     """Query all schedds history in parallel processes.
 
     schedd_info: list of (schedd_ad, schedd_name, schedd_type, health)
@@ -465,7 +495,12 @@ def query_history_parallel(schedd_info, watermarks, default_since=300,
         or a timestamp}
     default_since: seconds back from now for schedds with no watermark
 
-    Returns (history_jobs, new_watermarks).
+    completed_since: if set, also read completed jobs still in each
+        schedd's queue (see _worker_query_completed) that completed at
+        or after this time. Skipped for schedds with no running, idle or
+        held jobs, as in the queue query.
+
+    Returns (history_jobs, completed_jobs, new_watermarks).
     Failed schedd queries keep their old watermark.
 
     The watermark is the newest history record read, not a time.
@@ -479,14 +514,17 @@ def query_history_parallel(schedd_info, watermarks, default_since=300,
 
     now = time.time()
     all_jobs = []
+    completed_jobs = []
     failed = []
+    failed_completed = []
     new_watermarks = {}
 
     ctx = mp.get_context("fork")
     with frozen_heap(), ProcessPoolExecutor(max_workers=max_workers,
                                             mp_context=ctx) as pool:
         futures = {}
-        for ad, name, stype, _health in schedd_info:
+        completed_futures = {}
+        for ad, name, stype, health in schedd_info:
             my_addr = classad_to_python(ad.get("MyAddress", ""))
             if not my_addr:
                 log.warning("schedd %s has no MyAddress, skipping history",
@@ -497,6 +535,24 @@ def query_history_parallel(schedd_info, watermarks, default_since=300,
             f = pool.submit(_worker_query_history,
                             name, my_addr, stype, watermark, projection)
             futures[f] = (name, watermark)
+            active = (health.get("TotalRunningJobs", 0)
+                      + health.get("TotalIdleJobs", 0)
+                      + health.get("TotalHeldJobs", 0))
+            if completed_since is not None and active:
+                f = pool.submit(_worker_query_completed, name, my_addr,
+                                stype, projection, completed_since)
+                completed_futures[f] = name
+
+        for f in as_completed(completed_futures):
+            name = completed_futures[f]
+            try:
+                jobs, _name = f.result()
+                completed_jobs.extend(jobs)
+                del jobs
+            except Exception:
+                log.warning("failed to query completed jobs on schedd %s, "
+                            "skipping", name, exc_info=True)
+                failed_completed.append(name)
 
         for f in as_completed(futures):
             name, watermark = futures[f]
@@ -521,8 +577,11 @@ def query_history_parallel(schedd_info, watermarks, default_since=300,
     if failed:
         log.warning("skipped %d failed history queries: %s",
                     len(failed), ", ".join(failed))
+    if failed_completed:
+        log.warning("skipped %d failed completed-job queries: %s",
+                    len(failed_completed), ", ".join(failed_completed))
 
-    return all_jobs, new_watermarks
+    return all_jobs, completed_jobs, new_watermarks
 
 
 # --- 4b. Summary ad queries ---

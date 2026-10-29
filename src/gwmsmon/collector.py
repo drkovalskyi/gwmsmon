@@ -77,7 +77,7 @@ from gwmsmon.query import (
     query_all, query_history_parallel, query_accounting_ads,
     query_unclaimed_by_tier,
 )
-from gwmsmon.state import EXIT_CODE_STATE_FILE, State
+from gwmsmon.state import EXIT_CODE_STATE_FILE, EXIT_CODE_WINDOW, State
 from gwmsmon.status_history import StatusHistory
 
 log = logging.getLogger("gwmsmon")
@@ -150,8 +150,10 @@ def main():
             state.update(jobs, summary_ads, factory_data, accounting_ads)
             del jobs, summary_ads, factory_data, accounting_ads
             gc.collect()
-            history_jobs, _ = query_history_parallel(schedd_info, {})
-            state.update_exit_codes(history_jobs)
+            history_jobs, completed_jobs, _ = query_history_parallel(
+                schedd_info, {},
+                completed_since=time.time() - EXIT_CODE_WINDOW)
+            state.update_exit_codes(history_jobs, completed_jobs)
         except Exception:
             log.error("canary failed", exc_info=True)
             sys.exit(1)
@@ -174,9 +176,14 @@ def main():
     state = State()
     state.restore(cfg)
     # Drop entities with no points left in retention before the first
-    # flush, which then deletes their files.
+    # flush, which then deletes their files; remove stale exit-code
+    # files and inactive workflow directories.
     t_m = time.perf_counter()
     state.maintenance()
+    try:
+        state.prune_dirs(cfg)
+    except Exception:
+        log.error("startup prune_dirs failed", exc_info=True)
     log.info("startup maintenance: %.1fs, %d time-series entities kept",
              time.perf_counter() - t_m,
              sum(len(v) for v in state.timeseries.values()))
@@ -233,23 +240,27 @@ def main():
             _malloc_trim()
             rss_phase["after_malloc_trim_1"] = _rss_mb()
 
-            # Exit code collection via schedd.history()
+            # Exit codes: schedd.history() plus completed jobs still in
+            # the queue (see _worker_query_completed)
             tp = time.perf_counter()
-            history_jobs, new_watermarks = query_history_parallel(
-                schedd_info, state.history_watermarks
-            )
+            history_jobs, completed_jobs, new_watermarks = (
+                query_history_parallel(
+                    schedd_info, state.history_watermarks,
+                    completed_since=time.time() - EXIT_CODE_WINDOW))
             phase_t["history_query"] = time.perf_counter() - tp
             state.history_watermarks = new_watermarks
             hist_count = len(history_jobs)
+            completed_count = len(completed_jobs)
             tp = time.perf_counter()
-            state.update_exit_codes(history_jobs)
+            state.update_exit_codes(history_jobs, completed_jobs)
             phase_t["update_exit_codes"] = time.perf_counter() - tp
-            del history_jobs, schedd_info
+            del history_jobs, completed_jobs, schedd_info
             for _ in range(3):
                 gc.collect()
             rss_phase["after_history"] = _rss_mb()
-            log.info("history query: %d jobs in %.1fs",
-                     hist_count, phase_t["history_query"])
+            log.info("history query: %d jobs, %d completed in queues, "
+                     "in %.1fs", hist_count, completed_count,
+                     phase_t["history_query"])
             _notify_watchdog(f"cycle {cycle}: history done")
 
             tp = time.perf_counter()

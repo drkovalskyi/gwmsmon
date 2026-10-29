@@ -330,12 +330,28 @@ These carry much more information than the raw HTCondor `ExitCode` (0-255):
 
 | View          | Primary code                        | Fallback     |
 |---------------|-------------------------------------|--------------|
-| prodview      | `Chirp_WMCore_cmsRun_ExitCode`      | `ExitCode`   |
+| prodview      | WMAgent rule (below)                | —            |
 | analysisview  | `Chirp_CRAB3_Job_ExitCode`          | `ExitCode`   |
-| globalview    | Best Chirp → `SIG:N` → `ExitCode`  | —            |
+| globalview    | WMAgent rule for WMAgent jobs; else best Chirp → `SIG:N` → `ExitCode` | — |
 
-For **globalview**, the fallback chain is:
-1. `Chirp_WMCore_cmsRun_ExitCode` or `Chirp_CRAB3_Job_ExitCode` (CMS jobs)
+**WMAgent rule** (`exitcodes.wmagent_exit_code`):
+1. `ExitCode` == 0 → success.
+2. `ExitCode` ≠ 0 and `Chirp_WMCore_cmsRun_ExitCode` non-zero → the
+   Chirp code (CMSSW's full exit code, e.g. 8028).
+3. `ExitCode` ≠ 0 and the Chirp code 0 or missing → a failure outside
+   cmsRun, e.g. a WMAgent watchdog kill. HTCondor keeps only the low 8
+   bits of the wrapper's exit status (50660 → 228), so the code is the
+   WMCore code with that low byte when exactly one known code has it,
+   else the raw `ExitCode`.
+
+The Chirp code is CMSSW's exit code only. Preferring it whenever it
+was set recorded watchdog kills as successes: at T1_ES_PIC, 42 of 443
+production jobs in an hour had Chirp 0 and `ExitCode` 228 (MONIT:
+50660). `describe()` labels a raw 1–255 code that is not in the table
+with the WMCore code(s) sharing its low byte.
+
+For **globalview** non-WMAgent jobs, the fallback chain is:
+1. `Chirp_CRAB3_Job_ExitCode` (or `Chirp_WMCore_cmsRun_ExitCode`)
 2. If `ExitBySignal` is true: store as `SIG:<ExitCode>` (e.g., `SIG:9`)
 3. Otherwise: raw `ExitCode`
 

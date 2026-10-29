@@ -12,6 +12,8 @@ import re
 import tempfile
 import time
 
+from gwmsmon.exitcodes import wmagent_exit_code
+
 log = logging.getLogger(__name__)
 
 # Safe pattern for workflow/request/site names used in filesystem paths
@@ -1287,9 +1289,12 @@ class State:
         rolling window.
 
         Exit code selection per view:
-        - prodview: Chirp_WMCore_cmsRun_ExitCode (fallback ExitCode)
+        - prodview: exitcodes.wmagent_exit_code (ExitCode decides
+          success; non-zero Chirp_WMCore_cmsRun_ExitCode gives the
+          CMSSW code; else ExitCode mapped back to its WMCore code)
         - analysisview: Chirp_CRAB3_Job_ExitCode (fallback ExitCode)
-        - globalview: best Chirp code, then ExitBySignal as SIG:N, then ExitCode
+        - globalview: WMAgent jobs as prodview; others best Chirp code,
+          then ExitBySignal as SIG:N, then ExitCode
         """
         count = 0
         errors = 0
@@ -1324,10 +1329,11 @@ class State:
 
             # prodview: jobs with WMAgent_RequestName
             request = job.get("WMAgent_RequestName")
+            wm_code = (wmagent_exit_code(
+                raw_exit, job.get("Chirp_WMCore_cmsRun_ExitCode"))
+                if request else None)
             if request:
-                chirp_prod = job.get("Chirp_WMCore_cmsRun_ExitCode")
-                code_str = str(chirp_prod if chirp_prod is not None
-                               else raw_exit)
+                code_str = wm_code
                 bucket = _ensure(self.exit_codes, "prodview", request)
                 bucket.setdefault(minute, {})
                 bucket[minute].setdefault(code_str, 0)
@@ -1410,11 +1416,14 @@ class State:
                     self._add_efficiency("analysisview", wf_key, site,
                                          minute, code_str, job)
 
-            # globalview: all jobs — best Chirp, then signal, then raw
+            # globalview: WMAgent jobs as in prodview; others best
+            # Chirp, then signal, then raw
             chirp_gv = job.get("Chirp_WMCore_cmsRun_ExitCode")
             if chirp_gv is None:
                 chirp_gv = job.get("Chirp_CRAB3_Job_ExitCode")
-            if chirp_gv is not None:
+            if wm_code is not None:
+                gv_code = wm_code
+            elif chirp_gv is not None:
                 gv_code = str(chirp_gv)
             elif job.get("ExitBySignal"):
                 gv_code = "SIG:{}".format(raw_exit)

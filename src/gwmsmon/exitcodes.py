@@ -183,18 +183,61 @@ SIGNALS = {
 }
 
 
+# HTCondor keeps only the low 8 bits of a job's exit status: a WMAgent
+# wrapper exiting with 50660 shows up as ExitCode 228. Known codes by
+# low byte, to map such an ExitCode back to the WMCore code.
+_BY_LOW_BYTE = {}
+for _code in WM_JOB_ERROR_CODES:
+    _BY_LOW_BYTE.setdefault(_code % 256, []).append(_code)
+
+
+def wmagent_exit_code(exit_code, cmsrun_code):
+    """Exit code string for a WMAgent job.
+
+    exit_code: HTCondor ExitCode (0-255). It decides success or failure:
+        the job wrapper exits non-zero for every failure, including
+        WMAgent watchdog kills (50660 etc.) that CMSSW never sees.
+    cmsrun_code: Chirp_WMCore_cmsRun_ExitCode, or None. CMSSW's full
+        exit code; it stays 0 when the failure is outside cmsRun.
+
+    A non-zero cmsRun code is the failure reported. Otherwise only the
+    low byte of the WMCore code survives in ExitCode: map it back when
+    exactly one known code has that low byte (228 -> 50660), else keep
+    the raw ExitCode.
+    """
+    if not exit_code:
+        return "0"
+    if cmsrun_code:
+        return str(cmsrun_code)
+    candidates = _BY_LOW_BYTE.get(exit_code % 256, [])
+    return str(candidates[0] if len(candidates) == 1 else exit_code)
+
+
 def describe(code_str):
     """Return description for an exit code string, or '' if unknown.
 
     Handles three formats:
     - "SIG:<N>" — signal kill (from ExitBySignal jobs)
-    - "<N>" — integer code, looked up in WM_JOB_ERROR_CODES
+    - "<N>" — integer code, looked up in WM_JOB_ERROR_CODES; an unknown
+      1-255 code is described by the WMCore codes with that low byte
     - anything else — empty string
     """
     if code_str.startswith("SIG:"):
         sig = int(code_str[4:])
         return "Killed by {}".format(SIGNALS.get(sig, "signal {}".format(sig)))
     try:
-        return WM_JOB_ERROR_CODES.get(int(code_str), "")
+        code = int(code_str)
     except (ValueError, TypeError):
         return ""
+    desc = WM_JOB_ERROR_CODES.get(code)
+    if desc is not None:
+        return desc
+    if 0 < code < 256:
+        candidates = sorted(_BY_LOW_BYTE.get(code, []))
+        if len(candidates) == 1:
+            c = candidates[0]
+            return f"Low 8 bits of WMCore {c}: {WM_JOB_ERROR_CODES[c]}"
+        if candidates:
+            return "Low 8 bits of WMCore " + " or ".join(
+                str(c) for c in candidates)
+    return ""

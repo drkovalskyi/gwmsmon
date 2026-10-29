@@ -26,6 +26,7 @@ import classad
 import htcondor
 
 from gwmsmon.convert import classad_to_python, convert_ad
+from gwmsmon.forking import frozen_heap
 
 log = logging.getLogger(__name__)
 
@@ -303,8 +304,8 @@ def query_schedds_parallel(schedd_info, projection=None, max_workers=8):
     t_phase_start = time.perf_counter()
 
     ctx = mp.get_context("fork")
-    with ProcessPoolExecutor(max_workers=max_workers,
-                             mp_context=ctx) as pool:
+    with frozen_heap(), ProcessPoolExecutor(max_workers=max_workers,
+                                            mp_context=ctx) as pool:
         futures = {}
         for ad, name, stype, health in schedd_info:
             total = (health.get("TotalRunningJobs", 0)
@@ -482,8 +483,8 @@ def query_history_parallel(schedd_info, watermarks, default_since=300,
     new_watermarks = {}
 
     ctx = mp.get_context("fork")
-    with ProcessPoolExecutor(max_workers=max_workers,
-                             mp_context=ctx) as pool:
+    with frozen_heap(), ProcessPoolExecutor(max_workers=max_workers,
+                                            mp_context=ctx) as pool:
         futures = {}
         for ad, name, stype, _health in schedd_info:
             my_addr = classad_to_python(ad.get("MyAddress", ""))

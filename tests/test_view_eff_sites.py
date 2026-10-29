@@ -66,16 +66,16 @@ def test_headline_excludes_unknown_and_emits_weights(tmp_path):
     assert mit["slot_ok"] == 900
     assert mit["slot_all"] == 1000
     assert mit["running_eff"] == 0.8
-    # 1h carries the same weights so the "Current (1h)" headline is
-    # filter-reactive too (the seeded bucket falls in the 1h window).
-    mit_1h = sec["sites"]["T2_US_MIT"]["efficiency"]["1h"]
-    assert mit_1h["cpu"] == 800
-    assert mit_1h["wall_cpus"] == 1000
+    # 3h carries the same weights so the "Current (3h)" headline is
+    # filter-reactive too (the seeded bucket falls in the 3h window).
+    mit_3h = sec["sites"]["T2_US_MIT"]["efficiency"]["3h"]
+    assert mit_3h["cpu"] == 800
+    assert mit_3h["wall_cpus"] == 1000
 
 
 def test_completion_xref_keyed_by_user_with_7d_weights(tmp_path):
     """analysisview completion_cross_reference is keyed by user (not
-    user/task) and each (user, site) entry carries 1h + 24h + 7d
+    user/task) and each (user, site) entry carries 3h + 24h + 7d
     weights, so the JS can re-weight the headline when filtering by user
     and can retarget columns to the ?hours= window. The no-site bucket
     never appears."""
@@ -97,7 +97,7 @@ def test_completion_xref_keyed_by_user_with_7d_weights(tmp_path):
     assert "Unknown" not in xref["alice"]
     vals = xref["alice"]["T2_US_MIT"]
     # Three fixed 6-wide blocks so the JS can index a window by offset:
-    # 1h=0, 24h=6, 7d=12.
+    # 3h=0, 24h=6, 7d=12.
     assert len(vals) == 18
     block = [8, 0, 800, 1000, 900, 1000]  # done, fail, cpu, wall, sok, sall
     # The single seeded bucket is recent, so it lands in all three

@@ -30,7 +30,7 @@ The script rsyncs `src/gwmsmon/` and `systemd/` to the server, clears `__pycache
 | `/opt/gwmsmon/src/gwmsmon/` | Application source code |
 | `/opt/gwmsmon/systemd/` | Service unit files |
 | `/var/www/{prodview,analysisview,globalview,poolview,factoryview}/` | Pre-computed JSON data |
-| `/var/www/globalview/exit_code_state.json` | Persisted exit code and efficiency state (~60MB) |
+| `/var/www/globalview/exit_code_state.pickle` | Persisted exit code and efficiency state for restart recovery (~350MB, pickle) |
 | `/var/lib/gwmsmon/` | Working directory, collector lock file |
 
 ## Configuration
@@ -120,7 +120,20 @@ ls -la /var/lib/gwmsmon/.collector.lock
 ```
 
 ### No exit code / efficiency data after restart
-State is restored from `/var/www/globalview/exit_code_state.json`. If missing or corrupt, data rebuilds over 1h (1h window) to 7d (full history). State flushes every 5 cycles.
+State is restored from `/var/www/globalview/exit_code_state.pickle` (or, once, from the older
+`exit_code_state.json`, which the first pickle save removes). It is saved every 30 min together
+with the history watermarks, so a restart re-reads history since the last save and loses nothing.
+If missing or corrupt, data rebuilds over 1h (1h window) to 7d (full history).
+
+### Weekly collector restart
+The collector exits by itself after a completed cycle once it has run for 7 days (`MAX_UPTIME` in
+`collector.py`), after saving time-series and exit-code state; systemd restarts it
+(`Restart=always`). A log line "exiting for the scheduled restart" marks it. This is expected.
+
+### Memory diagnostics
+tracemalloc is off by default; it slowed the collector several-fold (state.update loop 81s -> 12s
+without it, 2026-10-29). To enable per-cycle allocation
+snapshots, set `Environment=GWMSMON_TRACEMALLOC=1` in a drop-in for `gwmsmon-collect.service`.
 
 ### EOS log links not appearing
 ```bash

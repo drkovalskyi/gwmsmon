@@ -16,7 +16,7 @@ from flask import (Flask, abort, render_template, redirect, request,
 
 from gwmsmon import config
 from gwmsmon.exitcodes import describe as _describe_exit_code
-from gwmsmon.state import eos_log_dir
+from gwmsmon.state import EXIT_CODE_STATE_FILE, eos_log_dir
 
 log = logging.getLogger(__name__)
 
@@ -102,7 +102,7 @@ def _load_json(basedir, filename):
 # collector pre-aggregates are available (see EXIT_CODE_WINDOWS), so an
 # arbitrary N snaps up to the smallest window that covers it. The page
 # always renders the label it actually used.
-WINDOW_HOURS = [(1, "1h"), (24, "24h"), (168, "7d")]
+WINDOW_HOURS = [(3, "3h"), (24, "24h"), (168, "7d")]
 WINDOW_LABEL_HOURS = {label: hours for hours, label in WINDOW_HOURS}
 
 
@@ -202,7 +202,7 @@ def create_app(config_path="/etc/gwmsmon.conf"):
         status_data = _load_json(basedir, "service_status.json")
         updated = status_data.get("updated", 0)
         state_path = os.path.join(
-            cfg.get("globalview", "basedir"), "exit_code_state.json")
+            cfg.get("globalview", "basedir"), EXIT_CODE_STATE_FILE)
         state_size = 0
         try:
             state_size = os.path.getsize(state_path)
@@ -1212,7 +1212,7 @@ def create_app(config_path="/etc/gwmsmon.conf"):
         detail_windows = detail.get("windows", {})
 
         # Window filter. "7d" is served by the flat top-level aggregate
-        # (bucket retention is 7d, so they are the same set); 1h/24h come
+        # (bucket retention is 7d, so they are the same set); 3h/24h come
         # from the collector's window_detail. A missing window_detail
         # (JSON written by an older collector) falls back to the full
         # aggregate rather than rendering an empty page.

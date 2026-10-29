@@ -9,10 +9,10 @@
 </style>
 <h1>{{ view_cfg.title }} Overview</h1>
 
-{% set w1h = exit_codes.get('windows', {}).get('1h', {}) if exit_codes else {} %}
+{% set w3h = exit_codes.get('windows', {}).get('3h', {}) if exit_codes else {} %}
 {% set w24h = exit_codes.get('windows', {}).get('24h', {}) if exit_codes else {} %}
 {% set w7d = exit_codes.get('windows', {}).get('7d', {}) if exit_codes else {} %}
-{% set ve1h = exit_codes.get('efficiency', {}).get('1h', {}) if exit_codes else {} %}
+{% set ve3h = exit_codes.get('efficiency', {}).get('3h', {}) if exit_codes else {} %}
 {% set ve24h = exit_codes.get('efficiency', {}).get('24h', {}) if exit_codes else {} %}
 {% set ve7d = exit_codes.get('efficiency', {}).get('7d', {}) if exit_codes else {} %}
 {% set a7d = averages_7d if averages_7d is defined else {} %}
@@ -32,16 +32,16 @@
   </tr></thead>
   <tbody>
   <tr>
-    <td style="font-weight:600">Current (1h)</td>
+    <td style="font-weight:600">Current (3h)</td>
     <td style="text-align:right" id="stat-running">{{ totals.get('Running', 0)|fmt }}</td>
     <td style="text-align:right" id="stat-idle">{{ totals.get('MatchingIdle', 0)|fmt }}</td>
     <td style="text-align:right" id="stat-cpus-use">{{ totals.get('CpusInUse', 0)|fmt }}</td>
     <td style="text-align:right" id="stat-cpus-pend">{{ totals.get('CpusPending', 0)|fmt }}</td>
     <td style="text-align:right" id="stat-count">{{ workflows|length|fmt }}</td>
-    <td style="text-align:right" id="stat-done">{% if w1h.get('total') %}{{ w1h.total|fmt }}{% endif %}</td>
-    <td style="text-align:right" id="stat-fail-rate" class="{% if w1h.get('failure_rate', 0) > 0.05 %}warn{% endif %}">{% if w1h.get('total') %}{{ (w1h.failure_rate * 100)|round(1) }}%{% endif %}</td>
-    <td style="text-align:right" id="stat-cpu-eff" class="{% if ve1h.get('running_eff', 1) < 0.5 %}warn{% endif %}">{% if ve1h %}{{ (ve1h.running_eff * 100)|round(1) }}%{% endif %}</td>
-    <td style="text-align:right" id="stat-proc-eff" class="{% if ve1h.get('processing_eff', 1) < 0.8 %}warn{% endif %}">{% if ve1h %}{{ (ve1h.processing_eff * 100)|round(1) }}%{% endif %}</td>
+    <td style="text-align:right" id="stat-done">{% if w3h.get('total') %}{{ w3h.total|fmt }}{% endif %}</td>
+    <td style="text-align:right" id="stat-fail-rate" class="{% if w3h.get('failure_rate', 0) > 0.05 %}warn{% endif %}">{% if w3h.get('total') %}{{ (w3h.failure_rate * 100)|round(1) }}%{% endif %}</td>
+    <td style="text-align:right" id="stat-cpu-eff" class="{% if ve3h.get('running_eff', 1) < 0.5 %}warn{% endif %}">{% if ve3h %}{{ (ve3h.running_eff * 100)|round(1) }}%{% endif %}</td>
+    <td style="text-align:right" id="stat-proc-eff" class="{% if ve3h.get('processing_eff', 1) < 0.8 %}warn{% endif %}">{% if ve3h %}{{ (ve3h.processing_eff * 100)|round(1) }}%{% endif %}</td>
   </tr>
   <tr style="color:var(--text-muted)">
     <td style="font-weight:600">24h avg</td>
@@ -91,7 +91,7 @@
 
 {% if view != 'prodview' %}
 {% set wins = exit_codes.get('windows', {}) if exit_codes else {} %}
-{% set any_completions = wins.get('1h', {}).get('total', 0) > 0 or wins.get('24h', {}).get('total', 0) > 0 or wins.get('7d', {}).get('total', 0) > 0 %}
+{% set any_completions = wins.get('3h', {}).get('total', 0) > 0 or wins.get('24h', {}).get('total', 0) > 0 or wins.get('7d', {}).get('total', 0) > 0 %}
 {% if any_completions %}
 <details class="section" open data-section="{{ view }}_completion">
   <summary><h2>Completion Summary</h2></summary>
@@ -103,7 +103,7 @@
       <th data-sort="num">Failure Rate</th>
     </tr></thead>
     <tbody>
-    {% for wlabel in ['1h', '24h', '7d'] %}
+    {% for wlabel in ['3h', '24h', '7d'] %}
     {% set w = wins.get(wlabel, {}) %}
     {% if w.get('total', 0) > 0 %}
     <tr class="{% if wlabel == window %}window-active{% endif %}">
@@ -118,7 +118,7 @@
   </table>
 
   {% if exit_codes.get('annotated') %}
-  <h3 style="margin:12px 0 6px;font-size:13px;color:var(--text-th)">Exit Codes (last hour)</h3>
+  <h3 style="margin:12px 0 6px;font-size:13px;color:var(--text-th)">Exit Codes (last 3h)</h3>
   <table class="data-table compact sortable" data-sort-default="2:desc">
     <thead><tr>
       <th data-sort="num">Exit Code</th>
@@ -146,7 +146,7 @@
    below. Server-side (?hours=N) so it matches the exit-code pages. #}
 <div class="window-bar" data-window="{{ window }}">
   <span class="window-bar-label">Completion window:</span>
-  {% for wlabel in ['1h', '24h', '7d'] %}
+  {% for wlabel in ['3h', '24h', '7d'] %}
   <a class="window-opt {% if wlabel == window %}window-opt-active{% endif %}"
      href="?hours={{ window_hours.get(wlabel, 168) }}">{{ wlabel }}</a>
   {% endfor %}
@@ -223,9 +223,9 @@
     {# Selected window; falls back to the flat 7d keys when the
        collector hasn't written per-window data yet. #}
     {% set wfw = wfc.get('windows', {}).get(window) or wfc %}
-    {% set wf1h = wfc.get('windows', {}).get('1h', {}) %}
+    {% set wf3h = wfc.get('windows', {}).get('3h', {}) %}
     {% set wf24h = wfc.get('windows', {}).get('24h', {}) %}
-    <tr data-name="{{ name }}" data-running="{{ running.v }}" data-idle="{{ idle.v }}" data-cpus-use="{{ cpus_use.v }}" data-cpus-pend="{{ cpus_pend.v }}" data-done="{{ wfw.get('total', 0) }}" data-fail="{{ wfw.get('failures', 0) }}" data-done1h="{{ wf1h.get('total', 0) }}" data-fail1h="{{ wf1h.get('failures', 0) }}" data-done24h="{{ wf24h.get('total', 0) }}" data-fail24h="{{ wf24h.get('failures', 0) }}" data-cpu-eff="{{ wfw.get('running_eff', 0) }}" data-proc-eff="{{ wfw.get('processing_eff', 0) }}">
+    <tr data-name="{{ name }}" data-running="{{ running.v }}" data-idle="{{ idle.v }}" data-cpus-use="{{ cpus_use.v }}" data-cpus-pend="{{ cpus_pend.v }}" data-done="{{ wfw.get('total', 0) }}" data-fail="{{ wfw.get('failures', 0) }}" data-done3h="{{ wf3h.get('total', 0) }}" data-fail3h="{{ wf3h.get('failures', 0) }}" data-done24h="{{ wf24h.get('total', 0) }}" data-fail24h="{{ wf24h.get('failures', 0) }}" data-cpu-eff="{{ wfw.get('running_eff', 0) }}" data-proc-eff="{{ wfw.get('processing_eff', 0) }}">
       <td><a href="/{{ view }}/request/{{ name }}">{{ name }}</a></td>
       <td>{{ prio_info.get('prio', '')|fmt if prio_info else '' }}</td>
       <td>{{ running.v|fmt }}</td>
@@ -269,13 +269,13 @@
     {% for name, data in sites %}
     {% set sec = site_exit_codes.get(name, {}).get(window, {}) %}
     {% set seff = site_exit_codes.get(name, {}).get('efficiency', {}).get(window, {}) %}
-    {% set seff1h = site_exit_codes.get(name, {}).get('efficiency', {}).get('1h', {}) %}
+    {% set seff3h = site_exit_codes.get(name, {}).get('efficiency', {}).get('3h', {}) %}
     {% set seff24h = site_exit_codes.get(name, {}).get('efficiency', {}).get('24h', {}) %}
     {% set seff7d = site_exit_codes.get(name, {}).get('efficiency', {}).get('7d', {}) %}
     {# data-cpu*/wall*/slotok*/slotall* carry fixed windows so the stats
        rows stay correct; data-*sel carries the selected window, which is
        what this table's own columns show. #}
-    <tr data-name="{{ name }}" data-done="{{ sec.get('total', 0) }}" data-fail="{{ sec.get('failures', 0) }}" data-cpu-eff="{{ seff.get('running_eff', 0) }}" data-proc-eff="{{ seff.get('processing_eff', 0) }}" data-cpu="{{ seff7d.get('cpu', 0) }}" data-wall="{{ seff7d.get('wall_cpus', 0) }}" data-slotok="{{ seff7d.get('slot_ok', 0) }}" data-slotall="{{ seff7d.get('slot_all', 0) }}" data-cpu1h="{{ seff1h.get('cpu', 0) }}" data-wall1h="{{ seff1h.get('wall_cpus', 0) }}" data-slotok1h="{{ seff1h.get('slot_ok', 0) }}" data-slotall1h="{{ seff1h.get('slot_all', 0) }}" data-cpu24h="{{ seff24h.get('cpu', 0) }}" data-wall24h="{{ seff24h.get('wall_cpus', 0) }}" data-slotok24h="{{ seff24h.get('slot_ok', 0) }}" data-slotall24h="{{ seff24h.get('slot_all', 0) }}" data-cpusel="{{ seff.get('cpu', 0) }}" data-wallsel="{{ seff.get('wall_cpus', 0) }}" data-slotoksel="{{ seff.get('slot_ok', 0) }}" data-slotallsel="{{ seff.get('slot_all', 0) }}">
+    <tr data-name="{{ name }}" data-done="{{ sec.get('total', 0) }}" data-fail="{{ sec.get('failures', 0) }}" data-cpu-eff="{{ seff.get('running_eff', 0) }}" data-proc-eff="{{ seff.get('processing_eff', 0) }}" data-cpu="{{ seff7d.get('cpu', 0) }}" data-wall="{{ seff7d.get('wall_cpus', 0) }}" data-slotok="{{ seff7d.get('slot_ok', 0) }}" data-slotall="{{ seff7d.get('slot_all', 0) }}" data-cpu3h="{{ seff3h.get('cpu', 0) }}" data-wall3h="{{ seff3h.get('wall_cpus', 0) }}" data-slotok3h="{{ seff3h.get('slot_ok', 0) }}" data-slotall3h="{{ seff3h.get('slot_all', 0) }}" data-cpu24h="{{ seff24h.get('cpu', 0) }}" data-wall24h="{{ seff24h.get('wall_cpus', 0) }}" data-slotok24h="{{ seff24h.get('slot_ok', 0) }}" data-slotall24h="{{ seff24h.get('slot_all', 0) }}" data-cpusel="{{ seff.get('cpu', 0) }}" data-wallsel="{{ seff.get('wall_cpus', 0) }}" data-slotoksel="{{ seff.get('slot_ok', 0) }}" data-slotallsel="{{ seff.get('slot_all', 0) }}">
       <td><a href="/{{ view }}/site/{{ name }}">{{ name }}</a></td>
       <td>{{ data.get('Running', 0)|fmt }}</td>
       <td>{{ data.get('MatchingIdle', 0)|fmt }}</td>
@@ -354,7 +354,7 @@
   </div>
 
   {% set wins = exit_codes.get('windows', {}) if exit_codes else {} %}
-  {% set any_completions = wins.get('1h', {}).get('total', 0) > 0 or wins.get('24h', {}).get('total', 0) > 0 or wins.get('7d', {}).get('total', 0) > 0 %}
+  {% set any_completions = wins.get('3h', {}).get('total', 0) > 0 or wins.get('24h', {}).get('total', 0) > 0 or wins.get('7d', {}).get('total', 0) > 0 %}
   {% if any_completions %}
   <details class="section" open data-section="{{ view }}_completion">
     <summary><h2>Completion Summary</h2></summary>
@@ -366,7 +366,7 @@
         <th data-sort="num">Failure Rate</th>
       </tr></thead>
       <tbody>
-      {% for wlabel in ['1h', '24h', '7d'] %}
+      {% for wlabel in ['3h', '24h', '7d'] %}
       {% set w = wins.get(wlabel, {}) %}
       {% if w.get('total', 0) > 0 %}
       <tr class="{% if wlabel == window %}window-active{% endif %}">
@@ -381,7 +381,7 @@
     </table>
 
     {% if exit_codes.get('annotated') %}
-    <h3 style="margin:12px 0 6px;font-size:13px;color:var(--text-th)">Exit Codes (last hour)</h3>
+    <h3 style="margin:12px 0 6px;font-size:13px;color:var(--text-th)">Exit Codes (last 3h)</h3>
     <table class="data-table compact sortable" data-sort-default="2:desc">
       <thead><tr>
         <th data-sort="num">Exit Code</th>

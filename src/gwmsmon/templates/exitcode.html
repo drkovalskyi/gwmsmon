@@ -31,7 +31,7 @@
     {% endif %}
   </tr></thead>
   <tbody>
-  {% for wlabel in ['1h', '24h', '7d'] %}
+  {% for wlabel in ['3h', '24h', '7d'] %}
   {% set wval = detail_windows.get(wlabel, {}) if detail_windows.get(wlabel) is mapping else detail_windows.get(wlabel, 0) %}
   <tr class="{% if wlabel == window %}window-active{% endif %}">
     <td><a href="?hours={{ window_hours.get(wlabel, 168) }}">{{ wlabel }}</a></td>

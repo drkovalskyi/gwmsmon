@@ -2,12 +2,12 @@
 
 The overview's Workflows/Sites tables show completion + efficiency for
 one window, chosen by ?hours=N, and the stats table carries a fixed row
-per window (1h / 24h / 7d).
+per window (3h / 24h / 7d).
 
 Three things have to line up for that to be honest:
 
 1. completion_cross_reference must carry all three windows in fixed
-   6-wide blocks. The JS indexes a window by offset (1h=0, 24h=6,
+   6-wide blocks. The JS indexes a window by offset (3h=0, 24h=6,
    7d=12), so a wrong width or order silently mislabels every
    filter-reactive number.
 2. wf_completion must carry per-window totals AND efficiency, so the
@@ -50,13 +50,13 @@ def _bucket(age_seconds):
 def _aged_state():
     """One prodview workflow at one site, across three age bands.
 
-    recent (30 min) -> in 1h, 24h, 7d
+    recent (30 min) -> in 3h, 24h, 7d
     mid    (6 h)    -> in 24h, 7d
     old    (5 d)    -> in 7d only
 
     Efficiency weights differ per band so running_eff comes out
     distinct in each window:
-      1h  -> 900/1000  = 0.9
+      3h  -> 900/1000  = 0.9
       24h -> 1400/2000 = 0.7
       7d  -> 1500/3000 = 0.5
     """
@@ -92,7 +92,7 @@ def _aged_state():
 # --- cross-reference layout ---
 
 def test_xref_blocks_are_per_window(tmp_path):
-    """1h/24h/7d blocks must differ when the data is aged."""
+    """3h/24h/7d blocks must differ when the data is aged."""
     cfg = _make_cfg(tmp_path)
     _aged_state()._flush_one_view(cfg, "prodview")
     xref = json.loads(
@@ -100,7 +100,7 @@ def test_xref_blocks_are_per_window(tmp_path):
     vals = xref["ReReco-Test"]["T2_US_MIT"]
     assert len(vals) == 18
 
-    # done, fail per window: 1h = 10/1, 24h = 30/3, 7d = 130/43
+    # done, fail per window: 3h = 10/1, 24h = 30/3, 7d = 130/43
     assert vals[0:2] == [10, 1]
     assert vals[6:8] == [30, 3]
     assert vals[12:14] == [130, 43]
@@ -120,7 +120,7 @@ def test_xref_block_order_is_ascending_by_window(tmp_path):
     vals = xref["ReReco-Test"]["T2_US_MIT"]
     for i in range(6):
         assert vals[i] <= vals[i + 6] <= vals[i + 12], (
-            f"block index {i} not monotonic across 1h/24h/7d")
+            f"block index {i} not monotonic across 3h/24h/7d")
 
 
 # --- wf_completion per-window ---
@@ -131,12 +131,12 @@ def test_wf_completion_carries_all_windows(tmp_path):
     wfc = json.loads(
         (tmp_path / "prodview" / "wf_completion.json").read_text())
     w = wfc["workflows"]["ReReco-Test"]["windows"]
-    assert set(w) == {"1h", "24h", "7d"}
+    assert set(w) == {"3h", "24h", "7d"}
 
-    assert w["1h"]["total"] == 10
+    assert w["3h"]["total"] == 10
     assert w["24h"]["total"] == 30
     assert w["7d"]["total"] == 130
-    assert w["1h"]["failures"] == 1
+    assert w["3h"]["failures"] == 1
     assert w["24h"]["failures"] == 3
     assert w["7d"]["failures"] == 43
 
@@ -148,10 +148,10 @@ def test_wf_completion_efficiency_is_windowed(tmp_path):
     wfc = json.loads(
         (tmp_path / "prodview" / "wf_completion.json").read_text())
     w = wfc["workflows"]["ReReco-Test"]["windows"]
-    assert w["1h"]["running_eff"] == pytest.approx(0.9)
+    assert w["3h"]["running_eff"] == pytest.approx(0.9)
     assert w["24h"]["running_eff"] == pytest.approx(0.7)
     assert w["7d"]["running_eff"] == pytest.approx(0.5)
-    assert w["1h"]["processing_eff"] == pytest.approx(0.95)
+    assert w["3h"]["processing_eff"] == pytest.approx(0.95)
     assert w["24h"]["processing_eff"] == pytest.approx(0.775)
 
 
@@ -191,7 +191,7 @@ def test_summary_has_per_window_averages(tmp_path):
     summary = json.loads(
         (tmp_path / "prodview" / "summary.json").read_text())
     avgs = summary["averages"]
-    assert set(avgs) >= {"1h", "24h", "7d"}
+    assert set(avgs) >= {"3h", "24h", "7d"}
     assert avgs["24h"]["Running"] == 1000
     assert avgs["7d"]["Running"] < 300
     # Legacy key preserved for compatibility.
@@ -240,7 +240,7 @@ def _body(client, url):
 
 @pytest.mark.parametrize("qs,expected", [
     ("", "7d"),
-    ("?hours=1", "1h"),
+    ("?hours=1", "3h"),
     ("?hours=24", "24h"),
     ("?hours=168", "7d"),
     ("?hours=5", "24h"),
@@ -261,7 +261,7 @@ def test_overview_stats_table_has_24h_row(client):
 
 
 def test_overview_window_changes_workflow_numbers(client):
-    """Done for the seeded workflow: 10 (1h), 30 (24h), 130 (7d)."""
+    """Done for the seeded workflow: 10 (3h), 30 (24h), 130 (7d)."""
     b1 = _body(client, "/prodview/?hours=1")
     b24 = _body(client, "/prodview/?hours=24")
     b7 = _body(client, "/prodview/?hours=168")
@@ -281,7 +281,7 @@ def test_overview_sites_carry_all_window_weights(client):
     """updateHeadlineFromSites needs fixed-window weights for every
     stats row, plus the selected window for the table's own columns."""
     body = _body(client, "/prodview/?hours=1")
-    for attr in ("data-cpu1h", "data-wall1h", "data-cpu24h", "data-wall24h",
+    for attr in ("data-cpu3h", "data-wall3h", "data-cpu24h", "data-wall24h",
                  "data-cpu", "data-wall", "data-cpusel", "data-wallsel"):
         assert attr + '="' in body, attr
 

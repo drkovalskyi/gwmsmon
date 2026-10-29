@@ -165,10 +165,10 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
   var view = viewMatch ? viewMatch[1] : '';
 
   // completion_cross_reference entries are three fixed 6-wide blocks:
-  // [done, fail, cpu, wall, slot_ok, slot_all] x (1h, 24h, 7d).
+  // [done, fail, cpu, wall, slot_ok, slot_all] x (3h, 24h, 7d).
   // WIN_OFF maps a window label to its block offset.
   var XREF_LEN = 18;
-  var WIN_OFF = {'1h': 0, '24h': 6, '7d': 12};
+  var WIN_OFF = {'3h': 0, '24h': 6, '7d': 12};
   // Which window the server rendered the Done/Fail/Eff columns for
   // (?hours=N). The tables' own cells must be rewritten from this
   // block; the stats rows keep their own fixed windows.
@@ -206,14 +206,14 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
 
   // Recompute the efficiency headline as the wall-cpu-weighted
   // aggregate over the currently-visible site rows: Σcpu/Σ(wall×cpus)
-  // and Σslot_ok/Σslot_all, for both the "Current (1h)" and "7d avg"
+  // and Σslot_ok/Σslot_all, for both the "Current (3h)" and "7d avg"
   // rows. On load this sums every real site — the no-site "Unknown"
   // bucket is not a site row, so it is excluded by construction. When
   // the site list is filtered the headline follows the visible subset.
   //
-  // writeCurrent gates the 1h row: when a workflow filter is active
-  // the per-workflow path owns the 1h cells (it has exact
-  // per-(workflow,site) 1h weights), so we leave them alone. The 7d
+  // writeCurrent gates the 3h row: when a workflow filter is active
+  // the per-workflow path owns the 3h cells (it has exact
+  // per-(workflow,site) 3h weights), so we leave them alone. The 7d
   // cells are always driven from the site rows. (Under a workflow
   // filter the visible sites are those the workflows touch; exact
   // per-(workflow,site) 7d weighting is a later step — see notes.)
@@ -225,14 +225,14 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
   }
   function updateHeadlineFromSites(writeCurrent) {
     if (!sitesTable) return;
-    var c1 = 0, w1 = 0, o1 = 0, a1 = 0;  // 1h cpu, wall, slot_ok, slot_all
+    var c1 = 0, w1 = 0, o1 = 0, a1 = 0;  // 3h cpu, wall, slot_ok, slot_all
     var c2 = 0, w2 = 0, o2 = 0, a2 = 0;  // 24h
     var c7 = 0, w7 = 0, o7 = 0, a7 = 0;  // 7d
     sitesTable.querySelectorAll('tbody tr').forEach(function(row) {
       if (row.style.display === 'none') return;
       var d = row.dataset;
-      c1 += parseFloat(d.cpu1h)     || 0; w1 += parseFloat(d.wall1h)     || 0;
-      o1 += parseFloat(d.slotok1h)  || 0; a1 += parseFloat(d.slotall1h)  || 0;
+      c1 += parseFloat(d.cpu3h)     || 0; w1 += parseFloat(d.wall3h)     || 0;
+      o1 += parseFloat(d.slotok3h)  || 0; a1 += parseFloat(d.slotall3h)  || 0;
       c2 += parseFloat(d.cpu24h)    || 0; w2 += parseFloat(d.wall24h)    || 0;
       o2 += parseFloat(d.slotok24h) || 0; a2 += parseFloat(d.slotall24h) || 0;
       c7 += parseFloat(d.cpu)       || 0; w7 += parseFloat(d.wall)       || 0;
@@ -313,7 +313,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
       var cr = (crossRef && name) ? crossRef[name] : null;
       var cx = (completionXref && name) ? completionXref[name] : null;
       var wfCounts = null; // [R, I, C, P] over included sites
-      var wfComp = null;   // 18-el: [done,fail,cpu,wall,sok,sall] x 1h/24h/7d
+      var wfComp = null;   // 18-el: [done,fail,cpu,wall,sok,sall] x 3h/24h/7d
       // Build a site-subset contribution from the cross-references when
       // any filter is active. matchingSites (set only under a site
       // filter) restricts which sites count; otherwise all sites count
@@ -391,10 +391,10 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
           totals.slotOk7 += wfComp[16]; totals.slotAll7 += wfComp[17];
         } else {
           // No cross-ref for this row. stat-done/stat-fail-rate live in
-          // the 1h row, so fall back to the 1h attributes — data-done
-          // carries the ?hours= selected window, not 1h.
-          totals.done += parseInt(row.dataset.done1h) || 0;
-          totals.fail += parseInt(row.dataset.fail1h) || 0;
+          // the 3h row, so fall back to the 3h attributes — data-done
+          // carries the ?hours= selected window, not 3h.
+          totals.done += parseInt(row.dataset.done3h) || 0;
+          totals.fail += parseInt(row.dataset.fail3h) || 0;
           totals.done24 += parseInt(row.dataset.done24h) || 0;
           totals.fail24 += parseInt(row.dataset.fail24h) || 0;
         }
@@ -437,7 +437,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
       if (wfFilter && crossRef) {
         // Workflow filter active: recompute site values from visible workflows
         var siteTotals = {};
-        var siteCompTotals = {};  // {site: 18-el, 1h/24h/7d blocks}
+        var siteCompTotals = {};  // {site: 18-el, 3h/24h/7d blocks}
         visibleWfs.forEach(function(wf) {
           var sites = crossRef[wf];
           if (sites) {
@@ -902,7 +902,21 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
   }
 
   // Compute global max ratio from ALL data (unfiltered, both panels)
-  function globalMaxRatio(series) {
+  // Earliest timestamp any of `charts` displays. Series keep a 2-day
+  // margin past the longest window for left-edge interpolation; shared
+  // axis maxima must ignore it, or an off-screen outlier sets every
+  // axis on the page (cores/job up to 232 for an 8 cores/job workload
+  // on /globalview/request/dmytro, 2026-10-29).
+  function shownFrom(charts) {
+    var longest = 0;
+    charts.forEach(function(el) {
+      longest = Math.max(longest,
+                         INTERVALS[el.dataset.interval] || INTERVALS.hourly);
+    });
+    return Math.floor(Date.now() / 1000) - longest;
+  }
+
+  function globalMaxRatio(series, tMin) {
     var maxR = 0;
     PANELS.forEach(function(p) {
       var cpusPts = series[p.cpusKey] || {t:[],v:[]};
@@ -912,6 +926,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
         jobsMap[jobsPts.t[i]] = jobsPts.v[i];
       }
       for (var i = 0; i < cpusPts.t.length; i++) {
+        if (cpusPts.t[i] < tMin) continue;
         var j = jobsMap[cpusPts.t[i]];
         if (j > 0 && cpusPts.v[i] > 0) {
           var r = cpusPts.v[i] / j;
@@ -1321,9 +1336,9 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
           [cC, 'CPU Eff (' + EFF_ROLL_H + 'h)', fmtPct(cpuRoll[i])],
           [pC, 'Proc Eff (' + EFF_ROLL_H + 'h)', fmtPct(procRoll[i])],
           [null, 'Jobs (' + EFF_ROLL_H + 'h)', fmtCount(jobsRoll[i])],
-          [cC + '80', 'CPU Eff (1h)', fmtPct(cpuRaw[i])],
-          [pC + '80', 'Proc Eff (1h)', fmtPct(procRaw[i])],
-          [null, 'Jobs (1h)', fmtCount(jobs[i])],
+          [cC + '80', 'CPU Eff (3h)', fmtPct(cpuRaw[i])],
+          [pC + '80', 'Proc Eff (3h)', fmtPct(procRaw[i])],
+          [null, 'Jobs (3h)', fmtCount(jobs[i])],
         ];
       })],
       scales: {
@@ -1336,8 +1351,8 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
       ],
       series: [
         {},
-        { scale: 'pct', stroke: cC + '40', width: 1, label: 'CPU Eff (1h)' },
-        { scale: 'pct', stroke: pC + '40', width: 1, label: 'Proc Eff (1h)' },
+        { scale: 'pct', stroke: cC + '40', width: 1, label: 'CPU Eff (3h)' },
+        { scale: 'pct', stroke: pC + '40', width: 1, label: 'Proc Eff (3h)' },
         { scale: 'pct', stroke: cC, width: 2, label: 'CPU Eff' },
         { scale: 'pct', stroke: pC, width: 2, label: 'Proc Eff' },
       ],
@@ -1346,7 +1361,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
   }
 
   // Site efficiency panel (/<view>/sites): one metric over 7d or 30d
-  // from the site timeseries (trailing-1h value per collector cycle,
+  // from the site timeseries (trailing-3h value per collector cycle,
   // hourly means past 3.5d). Zeros are the sparse store's gap markers,
   // not measurements, and are dropped. Faint: hourly means; bold:
   // trailing mean over `roll` hours (needs a third of them non-empty).
@@ -1419,7 +1434,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
       plugins: [effTooltipPlugin(function(i) {
         return [
           [color, EFF_LABELS[metric] + ' (' + cfg.roll + 'h)', fmtPct(roll[i])],
-          [color + '80', EFF_LABELS[metric] + ' (1h)', fmtPct(raw[i])],
+          [color + '80', EFF_LABELS[metric] + ' (3h)', fmtPct(raw[i])],
         ];
       })],
       scales: {
@@ -1432,7 +1447,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
       ],
       series: [
         {},
-        { scale: 'pct', stroke: color + '40', width: 1, label: '1h' },
+        { scale: 'pct', stroke: color + '40', width: 1, label: '3h' },
         { scale: 'pct', stroke: color, width: 2, label: cfg.roll + 'h' },
       ],
     };
@@ -2116,13 +2131,14 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
             // Compute shared scales for dual-panel charts
             var pageMaxRatio = 0;
             var sharedCpusYMax = {};
+            var dualFrom = shownFrom(dualCharts);
             if (dualCharts.length) {
               Object.keys(allData).forEach(function(s) {
                 var hasDual = groups[s].some(function(el) {
                   return !el.dataset.chartType;
                 });
                 if (!hasDual) return;
-                var mr = globalMaxRatio(allData[s]);
+                var mr = globalMaxRatio(allData[s], dualFrom);
                 if (mr > pageMaxRatio) pageMaxRatio = mr;
               });
               PANELS.forEach(function(panel) {
@@ -2134,7 +2150,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
                   if (!hasDual) return;
                   var _cp = allData[s][panel.cpusKey] || {t:[],v:[]};
                   for (var _i = 0; _i < _cp.v.length; _i++) {
-                    if (_cp.v[_i] > maxV) maxV = _cp.v[_i];
+                    if (_cp.t[_i] >= dualFrom && _cp.v[_i] > maxV) maxV = _cp.v[_i];
                   }
                 });
                 sharedCpusYMax[panel.cpusKey] = alignedCpusMax(maxV);
@@ -2144,6 +2160,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
 
             // Compute shared y-max for simple charts
             var simpleMaxV = 0;
+            var simpleFrom = shownFrom(simpleCharts);
             if (simpleCharts.length) {
               Object.keys(allData).forEach(function(s) {
                 var hasSimple = groups[s].some(function(el) {
@@ -2154,7 +2171,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
                 Object.keys(series).forEach(function(k) {
                   var _sp = series[k] || {t:[],v:[]};
                   for (var _i = 0; _i < _sp.v.length; _i++) {
-                    if (_sp.v[_i] > simpleMaxV) simpleMaxV = _sp.v[_i];
+                    if (_sp.t[_i] >= simpleFrom && _sp.v[_i] > simpleMaxV) simpleMaxV = _sp.v[_i];
                   }
                 });
               });

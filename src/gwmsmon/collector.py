@@ -77,16 +77,26 @@ from gwmsmon.query import (
     query_all, query_history_parallel, query_accounting_ads,
     query_unclaimed_by_tier,
 )
-from gwmsmon.state import State
+from gwmsmon.state import EXIT_CODE_STATE_FILE, State
 from gwmsmon.status_history import StatusHistory
 
 log = logging.getLogger("gwmsmon")
 
-COOLDOWN = 60  # seconds between cycles (fixed initially)
+# Minimum time between cycle starts; a faster cycle sleeps the rest.
+# Bounds the query load on the schedds (~100s cycles otherwise) and
+# the number of full-resolution time-series points kept.
+CYCLE_PERIOD = 300
+# Exit after a completed cycle once up this long; systemd restarts the
+# service (Restart=always). A safety net against slow memory growth.
+# The exit goes through the normal shutdown flush, so nothing is lost.
+MAX_UPTIME = 7 * 86400
 TS_FLUSH_INTERVAL = 1  # flush time-series every cycle (incremental — only
                        # dirty entities; the first call after restart and
                        # the cycle after maintenance() do a full flush)
 MAINTENANCE_INTERVAL = 60  # run maintenance every N cycles
+# Save exit-code state (restart recovery only) at most this often. A
+# restart from an older save re-reads history from its watermarks.
+EC_STATE_FLUSH_SECONDS = 1800
 
 _shutdown = False
 
@@ -163,6 +173,13 @@ def main():
     cfg = config.load(args.config)
     state = State()
     state.restore(cfg)
+    # Drop entities with no points left in retention before the first
+    # flush, which then deletes their files.
+    t_m = time.perf_counter()
+    state.maintenance()
+    log.info("startup maintenance: %.1fs, %d time-series entities kept",
+             time.perf_counter() - t_m,
+             sum(len(v) for v in state.timeseries.values()))
     status_history = StatusHistory()
     status_history.restore(cfg.get("prodview", "basedir"))
 
@@ -170,10 +187,14 @@ def main():
     signal.signal(signal.SIGINT, _handle_signal)
 
     # Memory leak diagnostic: snapshot allocations between cycles
-    # to identify what's growing. Runs continuously; small overhead.
-    tracemalloc.start(10)
+    # to identify what's growing. Opt-in (GWMSMON_TRACEMALLOC=1): it
+    # traces every allocation, in forked workers too, and the
+    # snapshot diff alone took ~30s per cycle.
+    if os.environ.get("GWMSMON_TRACEMALLOC") == "1":
+        tracemalloc.start(10)
     tm_prev = None
 
+    ec_state_saved = started = time.time()
     cycle = 0
     while not _shutdown:
         cycle += 1
@@ -250,11 +271,14 @@ def main():
                     cfg, progress=lambda c=cycle: _notify_watchdog(
                         f"cycle {c}: flush_ts in progress"))
                 phase_t["flush_ts"] = time.perf_counter() - tp
-                _notify_watchdog(f"cycle {cycle}: flush_ts written")
+                _notify_watchdog(f"cycle {cycle}: flush_ts done")
+
+            if time.time() - ec_state_saved >= EC_STATE_FLUSH_SECONDS:
                 tp = time.perf_counter()
                 state.flush_exit_code_state(cfg)
                 phase_t["flush_ec_state"] = time.perf_counter() - tp
-                _notify_watchdog(f"cycle {cycle}: flush_ts done")
+                ec_state_saved = time.time()
+                _notify_watchdog(f"cycle {cycle}: flush_ec_state done")
 
             if cycle % MAINTENANCE_INTERVAL == 0:
                 tp = time.perf_counter()
@@ -324,14 +348,16 @@ def main():
 
         # tracemalloc: top allocators + diff vs prev cycle
         try:
-            snap = tracemalloc.take_snapshot()
-            top = snap.statistics('lineno')[:8]
-            log.info("tracemalloc top 8 (cycle %d):", cycle)
+            snap = (tracemalloc.take_snapshot()
+                    if tracemalloc.is_tracing() else None)
+            top = snap.statistics('lineno')[:8] if snap else []
+            if top:
+                log.info("tracemalloc top 8 (cycle %d):", cycle)
             for stat in top:
                 log.info("  %.1fMB (%d blocks) %s",
                          stat.size / 1024 / 1024,
                          stat.count, stat.traceback[0])
-            if tm_prev is not None:
+            if snap is not None and tm_prev is not None:
                 diffs = snap.compare_to(tm_prev, 'lineno')
                 grew = [d for d in diffs if d.size_diff > 1024 * 1024][:8]
                 if grew:
@@ -373,7 +399,7 @@ def main():
 
         # Record status metrics for history charts
         state_path = os.path.join(
-            cfg.get("globalview", "basedir"), "exit_code_state.json")
+            cfg.get("globalview", "basedir"), EXIT_CODE_STATE_FILE)
         try:
             state_size_mb = round(os.path.getsize(state_path) / 1024 / 1024, 1)
         except OSError:
@@ -396,8 +422,12 @@ def main():
 
         if args.once:
             break
+        if time.time() - started >= MAX_UPTIME:
+            log.info("up %.1f days: exiting for the scheduled restart",
+                     (time.time() - started) / 86400)
+            break
 
-        sleep_time = max(0, COOLDOWN - elapsed)
+        sleep_time = max(0, CYCLE_PERIOD - (time.time() - t0))
         if sleep_time > 0 and not _shutdown:
             log.debug("sleeping %.0fs", sleep_time)
             # Sleep in small increments so we can respond to signals

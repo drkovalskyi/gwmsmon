@@ -106,7 +106,7 @@
 {% endif %}
 
 {% set wins = exit_codes.get('windows', {}) if exit_codes else {} %}
-{% set any_completions = wins.get('1h', {}).get('total', 0) > 0 or wins.get('24h', {}).get('total', 0) > 0 or wins.get('7d', {}).get('total', 0) > 0 %}
+{% set any_completions = wins.get('3h', {}).get('total', 0) > 0 or wins.get('24h', {}).get('total', 0) > 0 or wins.get('7d', {}).get('total', 0) > 0 %}
 {% if not any_completions and exit_codes and exit_codes.get('total', 0) > 0 %}
 {# Fallback for old data without windows #}
 {% set any_completions = true %}
@@ -128,7 +128,7 @@
       <th data-sort="num">CPU Hours</th>
     </tr></thead>
     <tbody>
-    {% for wlabel in ['1h', '24h', '7d'] %}
+    {% for wlabel in ['3h', '24h', '7d'] %}
     {% set w = wins.get(wlabel, {}) %}
     {% set we = eff.get(wlabel, {}) %}
     {% if w.get('total', 0) > 0 %}
@@ -158,7 +158,7 @@
   </table>
 
   {% if exit_codes.get('annotated') %}
-  <h3 style="margin:12px 0 6px;font-size:13px;color:var(--text-th)">Exit Codes (last hour)</h3>
+  <h3 style="margin:12px 0 6px;font-size:13px;color:var(--text-th)">Exit Codes (last 3h)</h3>
   <table class="data-table compact sortable" data-sort-default="2:desc">
     <thead><tr>
       <th data-sort="num">Exit Code</th>
@@ -194,11 +194,11 @@
         <th data-sort="num">CPUs Use</th>
         <th data-sort="num">CPUs Pend</th>
         <th data-sort="num">Uniq Pressure</th>
-        <th data-sort="num">Done (1h)</th>
-        <th data-sort="num">Fail (1h)</th>
-        <th data-sort="num">Fail % (1h)</th>
-        <th data-sort="num">CPU Eff (1h)</th>
-        <th data-sort="num">Proc Eff (1h)</th>
+        <th data-sort="num">Done (3h)</th>
+        <th data-sort="num">Fail (3h)</th>
+        <th data-sort="num">Fail % (3h)</th>
+        <th data-sort="num">CPU Eff (3h)</th>
+        <th data-sort="num">Proc Eff (3h)</th>
         <th data-sort="num">Done (7d)</th>
         <th data-sort="num">Fail (7d)</th>
         <th data-sort="num">Fail % (7d)</th>
@@ -208,7 +208,7 @@
     </thead>
     <tbody>
     {% for sname, data in sites %}
-    {% set sec = site_exit_codes.get(sname, {}).get('1h', {}) %}
+    {% set sec = site_exit_codes.get(sname, {}).get('3h', {}) %}
     {% set sec7 = site_exit_codes.get(sname, {}).get('7d', {}) %}
     <tr>
       <td><a href="/{{ view }}/site/{{ sname }}">{{ sname }}</a></td>

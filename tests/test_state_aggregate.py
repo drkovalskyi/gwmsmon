@@ -319,7 +319,7 @@ def test_flush_writes_globalview_owner_rollup(tmp_path):
     import time as _time
     cfg = _make_cfg(tmp_path)
     s = State()
-    # Use the current minute bucket so the 1h window includes the data
+    # Use the current minute bucket so the 3h window includes the data
     minute = int(_time.time()) // 60 * 60
     s.updated = minute
     s.exit_codes["globalview"] = {
@@ -333,13 +333,13 @@ def test_flush_writes_globalview_owner_rollup(tmp_path):
     assert alice_path.exists(), "alice owner roll-up missing"
     assert bob_path.exists(), "bob owner roll-up missing"
     alice = json.loads(alice_path.read_text())
-    # 1h window should sum: total=5+1+3+2=11, failures=1+2=3
-    assert alice["windows"]["1h"]["total"] == 11
-    assert alice["windows"]["1h"]["failures"] == 3
-    assert alice["windows"]["1h"]["codes"] == {"0": 8, "1": 1, "11": 2}
+    # 3h window should sum: total=5+1+3+2=11, failures=1+2=3
+    assert alice["windows"]["3h"]["total"] == 11
+    assert alice["windows"]["3h"]["failures"] == 3
+    assert alice["windows"]["3h"]["codes"] == {"0": 8, "1": 1, "11": 2}
     bob = json.loads(bob_path.read_text())
-    assert bob["windows"]["1h"]["total"] == 7
-    assert bob["windows"]["1h"]["failures"] == 0
+    assert bob["windows"]["3h"]["total"] == 7
+    assert bob["windows"]["3h"]["failures"] == 0
     assert (tmp_path / "globalview" / "alice"
             / "completion_histogram.json").exists()
 

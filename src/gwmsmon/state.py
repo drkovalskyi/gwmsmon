@@ -8,11 +8,13 @@ appends to time-series for active entities.
 import json
 import logging
 import os
+import pickle
 import re
 import tempfile
 import time
 
 from gwmsmon.exitcodes import wmagent_exit_code
+from gwmsmon.forking import frozen_heap
 
 log = logging.getLogger(__name__)
 
@@ -47,7 +49,13 @@ PRUNE_INACTIVE_DAYS = 30
 TS_FLUSH_PROGRESS_EVERY = 1000  # files between flush_timeseries progress calls
 EXIT_CODE_WINDOW = 7 * 86400       # retain 7 days of buckets
 EXIT_CODE_BUCKET = 600              # 10-minute bucket resolution
-EXIT_CODE_WINDOWS = {"1h": 3600, "24h": 86400, "7d": 7 * 86400}
+EXIT_CODE_WINDOWS = {"3h": 3 * 3600, "24h": 86400, "7d": 7 * 86400}
+# Exit-code state for restart recovery, in the globalview basedir.
+# Pickled: the JSON dump of ~1.3M workflow buckets took ~260s per
+# cycle, a pickle of the same data ~5s (2026-10-29). The JSON file is
+# still read once if no pickle exists, then removed.
+EXIT_CODE_STATE_FILE = "exit_code_state.pickle"
+_EXIT_CODE_STATE_JSON = "exit_code_state.json"
 
 
 def _window_cutoffs(now_site):
@@ -579,6 +587,11 @@ class State:
         # flush_timeseries then writes every entity once before going
         # back to incremental mode.
         self._ts_full_flush_needed = True
+        # Per-view entities maintenance() dropped; flush_timeseries
+        # deletes their files. Left on disk they were restored on every
+        # restart (449K files for 52K live entities, 2026-10-28) and
+        # rewritten by the full flush, so they never aged out.
+        self._ts_dead = {}
         # Timestamp of the previous _append_timeseries cycle and the
         # views that received appends this cycle — used to place
         # opening/closing zeros around silent gaps in sparse series.
@@ -635,7 +648,7 @@ class State:
                           for i in range(n_workers)]
                 ctx = mp.get_context("fork")
                 t_aggr = time.time()
-                with ctx.Pool(n_workers) as pool:
+                with frozen_heap(), ctx.Pool(n_workers) as pool:
                     results = pool.map(_worker_process_chunk, chunks)
                 t_workers = time.time() - t_aggr
             else:
@@ -1555,6 +1568,9 @@ class State:
                 dead = [ts for ts in buckets if ts < cutoff]
                 for ts in dead:
                     del buckets[ts]
+                if dead:
+                    # 7d totals changed: rewrite this workflow's files
+                    self._dirty_wfs.setdefault(view, set()).add(wf)
                 if not buckets:
                     dead_wfs.append(wf)
             for wf in dead_wfs:
@@ -1834,17 +1850,17 @@ class State:
                     "wall_cpu_hours": round(lt_wall / 3600, 1),
                 }
 
-            # Backward-compat top-level mirrors 1h window
-            ow_1h = owner_windows.get("1h", {})
+            # Backward-compat top-level mirrors 3h window
+            ow_3h = owner_windows.get("3h", {})
             owner_dir = os.path.join(basedir,
                                      owner.replace("/", os.sep))
             os.makedirs(owner_dir, exist_ok=True)
             _atomic_json(os.path.join(owner_dir, "exit_codes.json"), {
                 "updated": self.updated,
-                "codes": ow_1h.get("codes", {}),
-                "total": ow_1h.get("total", 0),
-                "failures": ow_1h.get("failures", 0),
-                "failure_rate": ow_1h.get("failure_rate", 0),
+                "codes": ow_3h.get("codes", {}),
+                "total": ow_3h.get("total", 0),
+                "failures": ow_3h.get("failures", 0),
+                "failure_rate": ow_3h.get("failure_rate", 0),
                 "windows": owner_windows,
                 "sites": owner_sites_ec,
                 "efficiency": owner_eff,
@@ -1895,24 +1911,29 @@ class State:
             if os.path.isdir(basedir):
                 views_to_flush.append(view)
 
+        # Taken before the children compute their own now_site, so the
+        # next flush's window-edge range covers every edge they missed.
+        flush_now_site = (
+            int(time.time()) // EXIT_CODE_BUCKET * EXIT_CODE_BUCKET)
         ctx = mp.get_context("fork")
         procs = []
-        for view in views_to_flush:
-            p = ctx.Process(target=self._flush_one_view, args=(cfg, view))
-            p.start()
-            procs.append((view, p))
         failed = []
-        for view, p in procs:
-            p.join()
-            if p.exitcode != 0:
-                failed.append((view, p.exitcode))
+        with frozen_heap():
+            for view in views_to_flush:
+                p = ctx.Process(target=self._flush_one_view,
+                                args=(cfg, view))
+                p.start()
+                procs.append((view, p))
+            for view, p in procs:
+                p.join()
+                if p.exitcode != 0:
+                    failed.append((view, p.exitcode))
         if failed:
             log.error("flush_exit_codes workers failed: %s", failed)
 
         # All views flushed: snapshot now_site and clear dirty tracker
         # in the parent. Children's clears (if any) didn't propagate.
-        self._last_flush_now_site = (
-            int(time.time()) // EXIT_CODE_BUCKET * EXIT_CODE_BUCKET)
+        self._last_flush_now_site = flush_now_site
         for v in self._dirty_wfs:
             self._dirty_wfs[v].clear()
 
@@ -1984,15 +2005,15 @@ class State:
 
             _ts["windows_view_eff"] = _t.perf_counter() - _t0; _t0 = _t.perf_counter()
 
-            # Backward-compat top-level from 1h window
-            w1h = windows.get("1h", {})
+            # Backward-compat top-level from 3h window
+            w3h = windows.get("3h", {})
             _atomic_json(os.path.join(basedir, "exit_codes.json"), {
                 "updated": self.updated,
-                "window": EXIT_CODE_WINDOWS["1h"],
-                "total": w1h.get("total", 0),
-                "failures": w1h.get("failures", 0),
-                "failure_rate": w1h.get("failure_rate", 0),
-                "codes": w1h.get("codes", {}),
+                "window": EXIT_CODE_WINDOWS["3h"],
+                "total": w3h.get("total", 0),
+                "failures": w3h.get("failures", 0),
+                "failure_rate": w3h.get("failure_rate", 0),
+                "codes": w3h.get("codes", {}),
                 "windows": windows,
                 "efficiency": view_eff,
             })
@@ -2010,20 +2031,32 @@ class State:
 
             _ts["topfile_hist"] = _t.perf_counter() - _t0; _t0 = _t.perf_counter()
 
-            # Per-workflow exit code files. Skip writes when neither the
-            # workflow nor its window cutoffs changed since last flush —
-            # the on-disk file is still accurate.
-            do_full = (now_site != self._last_flush_now_site)
+            # Per-workflow exit code files. Rewrite a workflow only when
+            # it gained completions or lost pruned buckets (dirty), or a
+            # 3h/24h/7d window edge moved past one of its buckets; else
+            # the on-disk file is still accurate. Rewriting every file
+            # whenever now_site moved meant a full rewrite on every
+            # cycle once cycles exceeded EXIT_CODE_BUCKET.
+            prev_site = self._last_flush_now_site
+            do_full = (not prev_site
+                       or now_site - prev_site > 3600)
+            edge_ts = set()
+            if not do_full:
+                for wsec in EXIT_CODE_WINDOWS.values():
+                    edge_ts.update(range(prev_site - wsec, now_site - wsec,
+                                         EXIT_CODE_BUCKET))
             dirty_set = self._dirty_wfs.get(view, set())
             wf_n = 0
             wf_written = 0
-            wf_completion = {}  # {wf: {total, failures, failure_rate}} for 1h
+            wf_completion = {}  # {wf: {total, failures, failure_rate}} for 3h
             for wf, codes in flat.items():
                 if not _safe_name(wf):
                     continue
                 wf_n += 1
                 wf_dir = os.path.join(basedir, wf.replace("/", os.sep))
-                needs_write = do_full or (wf in dirty_set)
+                wf_buckets = self.exit_codes.get(view, {}).get(wf, {})
+                needs_write = (do_full or wf in dirty_set
+                               or any(ts in wf_buckets for ts in edge_ts))
                 if needs_write:
                     os.makedirs(wf_dir, exist_ok=True)
                 # Per-site completion stats for this workflow
@@ -2048,7 +2081,6 @@ class State:
                     if site_windows:
                         wf_sites_ec[site] = site_windows
                 # Per-request windowed stats
-                wf_buckets = self.exit_codes.get(view, {}).get(wf, {})
                 wf_window_codes = _window_codes(wf_buckets, now_site)
                 wf_windows = {}
                 for wlabel, wcodes in wf_window_codes.items():
@@ -2117,15 +2149,15 @@ class State:
                             for wl in EXIT_CODE_WINDOWS
                         },
                     }
-                wf_w1h = wf_windows.get("1h", {})
+                wf_w3h = wf_windows.get("3h", {})
                 if not needs_write:
                     continue
                 _atomic_json(os.path.join(wf_dir, "exit_codes.json"), {
                     "updated": self.updated,
-                    "codes": wf_w1h.get("codes", {}),
-                    "total": wf_w1h.get("total", 0),
-                    "failures": wf_w1h.get("failures", 0),
-                    "failure_rate": wf_w1h.get("failure_rate", 0),
+                    "codes": wf_w3h.get("codes", {}),
+                    "total": wf_w3h.get("total", 0),
+                    "failures": wf_w3h.get("failures", 0),
+                    "failure_rate": wf_w3h.get("failure_rate", 0),
                     "windows": wf_windows,
                     "sites": wf_sites_ec,
                     "efficiency": wf_eff,
@@ -2327,19 +2359,19 @@ class State:
             # View-level per-site completion stats (aggregated across all workflows)
             # Also build completion cross-reference: {wf: {site: [done, fail]}}
             view_site_ec = {}
-            site_codes_1h = {}  # {site: {code: count}} for 1h window
+            site_codes_3h = {}  # {site: {code: count}} for 3h window
             site_codes_7d = {}  # {site: {code: count}} for 7d window
             # Cross-reference keyed by the same entity the overview table
             # uses (request for prodview, user for analysis/global) so the
             # JS filter and the per-user efficiency column key off one
             # value. Each (entity, site) entry carries all three windows
             # in fixed 6-wide blocks, so the JS can index a window by
-            # offset (1h=0, 24h=6, 7d=12) and re-weight whichever window
+            # offset (3h=0, 24h=6, 7d=12) and re-weight whichever window
             # ?hours= selected:
-            #   [done, fail, cpu, wall, sok, sall] x (1h, 24h, 7d)
+            #   [done, fail, cpu, wall, sok, sall] x (3h, 24h, 7d)
             # Real sites only — the no-site bucket never enters.
             completion_xref = {}
-            cutoff_1h = now_site - EXIT_CODE_WINDOWS["1h"]
+            cutoff_3h = now_site - EXIT_CODE_WINDOWS["3h"]
             cutoff_24h = now_site - EXIT_CODE_WINDOWS["24h"]
             cutoff_7d = now_site - EXIT_CODE_WINDOWS["7d"]
             view_cutoffs, view_oldest = _window_cutoffs(now_site)
@@ -2350,9 +2382,9 @@ class State:
                     wf_site_done24 = wf_site_fail24 = 0
                     wf_site_done7 = wf_site_fail7 = 0
                     sc7_dst = site_codes_7d.setdefault(site, {})
-                    sc1_dst = site_codes_1h.setdefault(site, {})
+                    sc1_dst = site_codes_3h.setdefault(site, {})
                     site_view_dst = view_site_ec.setdefault(site, {})
-                    # Single pass: per-window totals + per-code 1h/7d
+                    # Single pass: per-window totals + per-code 3h/7d
                     for ts, codes in buckets.items():
                         if ts < view_oldest:
                             continue
@@ -2372,14 +2404,14 @@ class State:
                         if ts >= cutoff_24h:
                             wf_site_done24 += tot
                             wf_site_fail24 += fail
-                        if ts >= cutoff_1h:
+                        if ts >= cutoff_3h:
                             for code, cnt in codes.items():
                                 sc1_dst[code] = sc1_dst.get(code, 0) + cnt
                                 wf_site_done += cnt
                                 if code != "0":
                                     wf_site_fail += cnt
                     if wf_site_done7 and site not in ("Unknown", "unknown"):
-                        # Per-(wf,site) efficiency weights, 1h/24h/7d.
+                        # Per-(wf,site) efficiency weights, 3h/24h/7d.
                         eff_b = self.efficiency_by_site.get(
                             view, {}).get(wf, {}).get(site, {})
                         c1 = w1 = o1 = a1 = 0
@@ -2401,7 +2433,7 @@ class State:
                                 w24 += bw
                                 o24 += bo
                                 a24 += ba
-                            if ts >= cutoff_1h:
+                            if ts >= cutoff_3h:
                                 c1 += bc
                                 w1 += bw
                                 o1 += bo
@@ -2428,7 +2460,7 @@ class State:
             site_ec_out = {}
             for site, wins in view_site_ec.items():
                 entry = dict(wins)
-                entry["codes"] = site_codes_1h.get(site, {})
+                entry["codes"] = site_codes_3h.get(site, {})
                 entry["codes_7d"] = site_codes_7d.get(site, {})
                 # Per-site efficiency (aggregate across workflows)
                 site_eff = {}
@@ -2567,156 +2599,65 @@ class State:
                      ", ".join(f"{k}={v:.1f}s" for k, v in _ts.items()))
 
     def flush_exit_code_state(self, cfg):
-        """Persist exit code buckets and watermarks for restart recovery."""
+        """Persist exit code buckets and watermarks for restart recovery.
+
+        Watermarks and buckets are saved together, so a restart from an
+        older save re-reads history from that save's watermarks and
+        loses nothing."""
         basedir = cfg.get("globalview", "basedir")
         if not os.path.isdir(basedir):
             return
-        _atomic_json(os.path.join(basedir, "exit_code_state.json"), {
+        _atomic_pickle(os.path.join(basedir, EXIT_CODE_STATE_FILE), {
             "watermarks": self.history_watermarks,
-            "exit_codes": {
-                view: {
-                    wf: {str(ts): codes for ts, codes in buckets.items()}
-                    for wf, buckets in workflows.items()
-                }
-                for view, workflows in self.exit_codes.items()
-            },
-            "exit_code_detail": {
-                view: {
-                    code: {
-                        str(ts): mb for ts, mb in buckets.items()
-                    }
-                    for code, buckets in codes.items()
-                }
-                for view, codes in self.exit_code_detail.items()
-            },
-            "exit_codes_by_site": {
-                view: {
-                    wf: {
-                        site: {
-                            str(ts): codes
-                            for ts, codes in buckets.items()
-                        }
-                        for site, buckets in sites.items()
-                    }
-                    for wf, sites in workflows.items()
-                }
-                for view, workflows in self.exit_codes_by_site.items()
-            },
+            "exit_codes": self.exit_codes,
+            "exit_code_detail": self.exit_code_detail,
+            "exit_codes_by_site": self.exit_codes_by_site,
             "failed_job_records": self.failed_job_records,
-            "efficiency": {
-                view: {
-                    wf: {str(ts): b for ts, b in buckets.items()}
-                    for wf, buckets in workflows.items()
-                }
-                for view, workflows in self.efficiency.items()
-            },
-            "efficiency_by_site": {
-                view: {
-                    wf: {
-                        site: {str(ts): b for ts, b in buckets.items()}
-                        for site, buckets in sites.items()
-                    }
-                    for wf, sites in workflows.items()
-                }
-                for view, workflows in self.efficiency_by_site.items()
-            },
+            "efficiency": self.efficiency,
+            "efficiency_by_site": self.efficiency_by_site,
             "efficiency_lifetime": self.efficiency_lifetime,
         })
+        legacy = os.path.join(basedir, _EXIT_CODE_STATE_JSON)
+        if os.path.exists(legacy):
+            os.remove(legacy)
 
     def restore_exit_code_state(self, cfg):
         """Load exit code state from disk on startup."""
         basedir = cfg.get("globalview", "basedir")
-        path = os.path.join(basedir, "exit_code_state.json")
-        if not os.path.exists(path):
-            return
+        path = os.path.join(basedir, EXIT_CODE_STATE_FILE)
+        legacy = os.path.join(basedir, _EXIT_CODE_STATE_JSON)
         try:
-            with open(path) as f:
-                data = json.load(f)
-            self.history_watermarks = data.get("watermarks", {})
-            raw = data.get("exit_codes", {})
-            for view, workflows in raw.items():
-                self.exit_codes[view] = {}
-                for wf, buckets in workflows.items():
-                    # Re-bucket old 1-minute timestamps to EXIT_CODE_BUCKET
-                    merged = {}
-                    for ts, codes in buckets.items():
-                        aligned = int(ts) // EXIT_CODE_BUCKET * EXIT_CODE_BUCKET
-                        if aligned not in merged:
-                            merged[aligned] = {}
-                        for code, count in codes.items():
-                            merged[aligned].setdefault(code, 0)
-                            merged[aligned][code] += count
-                    self.exit_codes[view][wf] = merged
-            self._prune_exit_code_window()
+            if os.path.exists(path):
+                with open(path, "rb") as f:
+                    data = pickle.load(f)
+                self.history_watermarks = data.get("watermarks", {})
+                self.exit_codes = data.get("exit_codes", {})
+                self.exit_code_detail = data.get("exit_code_detail", {})
+                self.exit_codes_by_site = data.get("exit_codes_by_site", {})
+                self.failed_job_records = data.get("failed_job_records", {})
+                self.efficiency = data.get("efficiency", {})
+                self.efficiency_by_site = data.get("efficiency_by_site", {})
+                self.efficiency_lifetime = data.get("efficiency_lifetime",
+                                                    {})
+                self._prune_exit_code_window()
+                self._prune_exit_detail_window()
+            elif os.path.exists(legacy):
+                with open(legacy) as f:
+                    self._restore_exit_code_json(json.load(f))
+            else:
+                return
 
-            # Restore exit_code_detail
-            raw_detail = data.get("exit_code_detail", {})
-            for view, codes in raw_detail.items():
-                self.exit_code_detail[view] = {}
-                for code, buckets in codes.items():
-                    merged = {}
-                    for ts, mb in buckets.items():
-                        aligned = int(ts) // EXIT_CODE_BUCKET * EXIT_CODE_BUCKET
-                        if aligned not in merged:
-                            merged[aligned] = {}
-                        dest = merged[aligned]
-                        for dim in ("workflows", "sites", "users"):
-                            for k, n in mb.get(dim, {}).items():
-                                dest.setdefault(dim, {})
-                                dest[dim].setdefault(k, 0)
-                                dest[dim][k] += n
-                    self.exit_code_detail[view][code] = merged
-            self._prune_exit_detail_window()
-
-            # Restore exit_codes_by_site
-            raw_by_site = data.get("exit_codes_by_site", {})
-            for view, workflows in raw_by_site.items():
-                self.exit_codes_by_site[view] = {}
-                for wf, sites in workflows.items():
-                    self.exit_codes_by_site[view][wf] = {}
-                    for site, buckets in sites.items():
-                        merged = {}
-                        for ts, codes in buckets.items():
-                            aligned = int(ts) // EXIT_CODE_BUCKET * EXIT_CODE_BUCKET
-                            if aligned not in merged:
-                                merged[aligned] = {}
-                            for code, count in codes.items():
-                                merged[aligned].setdefault(code, 0)
-                                merged[aligned][code] += count
-                        if merged:
-                            self.exit_codes_by_site[view][wf][site] = merged
-
-            # Restore failed_job_records and prune old entries
-            self.failed_job_records = data.get("failed_job_records", {})
-            cutoff_1h = int(time.time()) - EXIT_CODE_WINDOWS["1h"]
+            # Keep only the shortest window of failed job records
+            cutoff_3h = int(time.time()) - EXIT_CODE_WINDOWS["3h"]
             for view, sites in self.failed_job_records.items():
                 for site, wfs in list(sites.items()):
                     for wf, records in list(wfs.items()):
                         wfs[wf] = [r for r in records
-                                   if r.get("ts", 0) >= cutoff_1h]
+                                   if r.get("ts", 0) >= cutoff_3h]
                         if not wfs[wf]:
                             del wfs[wf]
                     if not wfs:
                         del sites[site]
-
-            # Restore efficiency
-            for raw_key, target in [
-                ("efficiency", self.efficiency),
-                ("efficiency_by_site", self.efficiency_by_site)]:
-                raw = data.get(raw_key, {})
-                for view, workflows in raw.items():
-                    target[view] = {}
-                    if raw_key == "efficiency":
-                        for wf, buckets in workflows.items():
-                            target[view][wf] = {
-                                int(ts): b for ts, b in buckets.items()}
-                    else:
-                        for wf, sites in workflows.items():
-                            target[view][wf] = {}
-                            for site, buckets in sites.items():
-                                target[view][wf][site] = {
-                                    int(ts): b for ts, b in buckets.items()}
-            self.efficiency_lifetime = data.get("efficiency_lifetime", {})
 
             total_wf = sum(len(wfs) for wfs in self.exit_codes.values())
             total_failed = sum(
@@ -2727,8 +2668,85 @@ class State:
             log.info("restored exit code state: %d watermarks, %d workflows, "
                      "%d failed job records",
                      len(self.history_watermarks), total_wf, total_failed)
-        except (json.JSONDecodeError, OSError):
+        except Exception:
             log.warning("failed to restore exit code state", exc_info=True)
+
+    def _restore_exit_code_json(self, data):
+        """Load the pre-pickle JSON state (string bucket keys)."""
+        self.history_watermarks = data.get("watermarks", {})
+        raw = data.get("exit_codes", {})
+        for view, workflows in raw.items():
+            self.exit_codes[view] = {}
+            for wf, buckets in workflows.items():
+                # Re-bucket old 1-minute timestamps to EXIT_CODE_BUCKET
+                merged = {}
+                for ts, codes in buckets.items():
+                    aligned = int(ts) // EXIT_CODE_BUCKET * EXIT_CODE_BUCKET
+                    if aligned not in merged:
+                        merged[aligned] = {}
+                    for code, count in codes.items():
+                        merged[aligned].setdefault(code, 0)
+                        merged[aligned][code] += count
+                self.exit_codes[view][wf] = merged
+        self._prune_exit_code_window()
+
+        # Restore exit_code_detail
+        raw_detail = data.get("exit_code_detail", {})
+        for view, codes in raw_detail.items():
+            self.exit_code_detail[view] = {}
+            for code, buckets in codes.items():
+                merged = {}
+                for ts, mb in buckets.items():
+                    aligned = int(ts) // EXIT_CODE_BUCKET * EXIT_CODE_BUCKET
+                    if aligned not in merged:
+                        merged[aligned] = {}
+                    dest = merged[aligned]
+                    for dim in ("workflows", "sites", "users"):
+                        for k, n in mb.get(dim, {}).items():
+                            dest.setdefault(dim, {})
+                            dest[dim].setdefault(k, 0)
+                            dest[dim][k] += n
+                self.exit_code_detail[view][code] = merged
+        self._prune_exit_detail_window()
+
+        # Restore exit_codes_by_site
+        raw_by_site = data.get("exit_codes_by_site", {})
+        for view, workflows in raw_by_site.items():
+            self.exit_codes_by_site[view] = {}
+            for wf, sites in workflows.items():
+                self.exit_codes_by_site[view][wf] = {}
+                for site, buckets in sites.items():
+                    merged = {}
+                    for ts, codes in buckets.items():
+                        aligned = int(ts) // EXIT_CODE_BUCKET * EXIT_CODE_BUCKET
+                        if aligned not in merged:
+                            merged[aligned] = {}
+                        for code, count in codes.items():
+                            merged[aligned].setdefault(code, 0)
+                            merged[aligned][code] += count
+                    if merged:
+                        self.exit_codes_by_site[view][wf][site] = merged
+
+        self.failed_job_records = data.get("failed_job_records", {})
+
+        # Restore efficiency
+        for raw_key, target in [
+            ("efficiency", self.efficiency),
+            ("efficiency_by_site", self.efficiency_by_site)]:
+            raw = data.get(raw_key, {})
+            for view, workflows in raw.items():
+                target[view] = {}
+                if raw_key == "efficiency":
+                    for wf, buckets in workflows.items():
+                        target[view][wf] = {
+                            int(ts): b for ts, b in buckets.items()}
+                else:
+                    for wf, sites in workflows.items():
+                        target[view][wf] = {}
+                        for site, buckets in sites.items():
+                            target[view][wf][site] = {
+                                int(ts): b for ts, b in buckets.items()}
+        self.efficiency_lifetime = data.get("efficiency_lifetime", {})
 
     # --- Step 6: Sparse time-series ---
 
@@ -2763,15 +2781,15 @@ class State:
         prod_sites = snap["prodview"].get("sites", {})
         for site, counts in prod_sites.items():
             self._ts_append("prodview", f"site:{site}", counts, now)
-        # Per-site failure rate and efficiency (1h window)
-        cutoff_1h = now - EXIT_CODE_WINDOWS["1h"]
+        # Per-site failure rate and efficiency (3h window)
+        cutoff_3h = now - EXIT_CODE_WINDOWS["3h"]
         for site in snap["prodview"]["sites"]:
             total = failures = 0
             cpu = wall_cpus = slot_ok = slot_all = 0
             for wf_sites in self.exit_codes_by_site.get("prodview", {}).values():
                 buckets = wf_sites.get(site, {})
                 for ts, codes in buckets.items():
-                    if ts < cutoff_1h:
+                    if ts < cutoff_3h:
                         continue
                     for code, cnt in codes.items():
                         total += cnt
@@ -2780,7 +2798,7 @@ class State:
             for wf_sites in self.efficiency_by_site.get("prodview", {}).values():
                 buckets = wf_sites.get(site, {})
                 for ts, b in buckets.items():
-                    if ts < cutoff_1h:
+                    if ts < cutoff_3h:
                         continue
                     cpu += b.get("cpu", 0)
                     wall_cpus += b.get("wall_cpus", 0)
@@ -2959,6 +2977,7 @@ class State:
 
             for e in dead_entities:
                 del entities[e]
+            self._ts_dead.setdefault(view, set()).update(dead_entities)
 
         # Prune efficiency_lifetime for workflows no longer in snapshot
         active_wfs = set(self.snapshot.get("prodview", {}).get(
@@ -3325,7 +3344,7 @@ class State:
         exceeds WatchdogSec=600 and killed the collector before it saved
         the exit-code state (restart loop 2026-09 to 2026-10-01)."""
         full = self._ts_full_flush_needed
-        n_total = n_written = 0
+        n_total = n_written = n_removed = 0
         for view in ("prodview", "analysisview", "globalview",
                       "poolview", "factoryview"):
             basedir = cfg.get(view, "basedir")
@@ -3355,8 +3374,25 @@ class State:
                 n_written += 1
                 if progress and n_written % TS_FLUSH_PROGRESS_EVERY == 0:
                     progress()
-        log.info("flush_timeseries: wrote %d/%d entities (%s)",
-                 n_written, n_total, "full" if full else "incremental")
+            dead = self._ts_dead.pop(view, ())
+            # A live entity can share a dead one's file name (got a new
+            # sample since maintenance, or "/" vs "_" in the name).
+            live = ({e.replace("/", "_").replace(":", "_")
+                     for e in entities} if dead else ())
+            for entity in dead:
+                safe_name = entity.replace("/", "_").replace(":", "_")
+                if safe_name in live:
+                    continue
+                try:
+                    os.remove(os.path.join(ts_dir, f"{safe_name}.json"))
+                except FileNotFoundError:
+                    continue
+                n_removed += 1
+                if progress and n_removed % TS_FLUSH_PROGRESS_EVERY == 0:
+                    progress()
+        log.info("flush_timeseries: wrote %d/%d entities (%s), "
+                 "removed %d dead", n_written, n_total,
+                 "full" if full else "incremental", n_removed)
         # Reset state after successful flush.
         self._ts_full_flush_needed = False
         for v in self._dirty_ts:
@@ -3448,6 +3484,23 @@ def _downsample_hourly(t_arr, v_arr):
         out_t.append(hour)
         out_v.append(round(sum(vals) / len(vals), 1))
     return out_t, out_v
+
+
+def _atomic_pickle(path, data):
+    """Write a pickle atomically (tmp + rename)."""
+    dirpath = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=dirpath, suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o640)
+        with os.fdopen(fd, "wb") as f:
+            pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.rename(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _atomic_json(path, data):

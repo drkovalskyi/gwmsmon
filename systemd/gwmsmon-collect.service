@@ -11,7 +11,9 @@ Environment=PYTHONPATH=/opt/gwmsmon/src
 Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/usr/bin/python3 -m gwmsmon.collector --verbose
 WorkingDirectory=/var/lib/gwmsmon
-Restart=on-failure
+# always: the collector also exits cleanly (code 0) for its weekly
+# restart (MAX_UPTIME in collector.py).
+Restart=always
 RestartSec=30
 UMask=0022
 StandardOutput=journal

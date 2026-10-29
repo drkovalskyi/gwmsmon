@@ -650,16 +650,17 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     });
     var timestamps = Object.keys(tSet).map(Number).sort(function(a,b){return a-b;});
     if (!timestamps.length) {
-      // No data in the window. If we have a prior value, render a
-      // flat line at that value across the whole chart so the user
-      // still sees the recent state instead of an empty chart.
+      // No samples in the window. A series whose last sample was 0 is
+      // still 0 (storage is sparse: zeros are recorded only where a
+      // series goes silent); any other value is unknown, so no line.
+      // Without any data, no chart.
       var hasPrior = lastBefore.some(function(p) { return p != null; });
       if (!hasPrior) return null;
-      var dataFlat = [new Float64Array([cutoff])];
+      var dataEdge = [new Float64Array([cutoff])];
       lastBefore.forEach(function(p) {
-        dataFlat.push(new Float64Array([p != null ? p.v : NaN]));
+        dataEdge.push(new Float64Array([p != null && p.v === 0 ? 0 : NaN]));
       });
-      return {data: dataFlat, tMin: cutoff, tMax: cutoff,
+      return {data: dataEdge, tMin: cutoff, tMax: cutoff,
               lastBefore: lastBefore};
     }
 
@@ -687,15 +688,19 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
             lastBefore: lastBefore};
   }
 
-  // Extend aligned data to fill both edges so the chart spans its full
-  // time window:
-  //   left edge:  insert a point at xMin, linearly interpolated
-  //               between the most-recent sample before the window
-  //               (aligned.lastBefore, captured by buildAligned) and
-  //               the first in-window sample. Only when no earlier
-  //               sample exists at all — the series truly has no
-  //               history — fall back to 0.
-  //   right edge: repeat the last in-window value through xMax.
+  // Add points at xMin and xMax so every series has a value slot at
+  // both edges of the chart window. Nothing is assumed about data we do
+  // not have, and a recorded 0 is data (storage is sparse: a 0 marks
+  // where a series went silent, and it stays 0 until its next sample):
+  //   left edge:  linearly interpolated between the most-recent sample
+  //               before the window (aligned.lastBefore, captured by
+  //               buildAligned) and the first in-window sample if those
+  //               are at most EDGE_MAX_GAP apart; else 0 if the sample
+  //               before the window was 0; else NaN, so the line starts
+  //               at the first sample instead of rising from a made-up 0.
+  //   right edge: 0 if the last sample is 0; else NaN, the line ends
+  //               at the last sample.
+  // uPlot skips NaN points, so the x range is unchanged.
   function extendToEdges(aligned, xMin, xMax) {
     if (!aligned || !aligned.data.length) return aligned;
     var ts = aligned.data[0];
@@ -714,7 +719,11 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
       var ns = new Float64Array(newLen);
       if (addLeft) ns[0] = interpAtEdge(prior[i - 1], ts, s, xMin);
       for (var j = 0; j < n; j++) ns[j + addLeft] = s[j];
-      if (addRight) ns[n + addLeft] = s[n - 1];
+      if (addRight) {
+        var k = n - 1;
+        while (k >= 0 && isNaN(s[k])) k--;
+        ns[n + addLeft] = (k >= 0 && s[k] === 0) ? 0 : NaN;
+      }
       newData.push(ns);
     }
     aligned.data = newData;
@@ -723,18 +732,75 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     return aligned;
   }
 
-  // Value at xMin for a series being left-extended: linear
-  // interpolation between the last sample before the window (prior =
-  // {t, v} or null) and the first non-NaN in-window sample; 0 when
-  // there is no earlier sample.
+  // Longest stretch without samples that the left edge interpolates
+  // across. Samples come every collector cycle (5 min), every 30 min or
+  // hour once downsampled; a longer gap means no data (collector down,
+  // series pruned), e.g. a month between a 2026-09-29 sample and the
+  // next one on /globalview/request/dmytro.
+  var EDGE_MAX_GAP = 2 * 3600;
+
+  // Value at xMin for a series being left-extended (see
+  // extendToEdges). prior = last sample before the window, {t, v} or
+  // null.
   function interpAtEdge(prior, ts, vals, xMin) {
-    if (prior == null) return 0;
+    if (prior == null) return NaN;
     var j = 0;
     while (j < vals.length && isNaN(vals[j])) j++;
-    if (j >= vals.length) return prior.v;
-    var dt = ts[j] - prior.t;
+    var dt = j < vals.length ? ts[j] - prior.t : Infinity;
+    if (dt > EDGE_MAX_GAP) return prior.v === 0 ? 0 : NaN;
     if (dt <= 0) return prior.v;
     return prior.v + (vals[j] - prior.v) * (xMin - prior.t) / dt;
+  }
+
+  // Before averaging into buckets: sparse storage has no samples
+  // inside a zero stretch (between the 0 recorded where a series went
+  // silent and its next sample), so those buckets would be missing and
+  // the line would bridge them at the neighbouring buckets' values.
+  // Add a 0 every `step` inside each zero stretch, including one
+  // running in from a 0 before the window or out to its end.
+  function densifyZeros(aligned, step, xMin, xMax) {
+    var ts = aligned.data[0];
+    var prior = aligned.lastBefore || [];
+    var add = {};  // t -> {series index: true}
+    for (var s = 1; s < aligned.data.length; s++) {
+      var v = aligned.data[s];
+      var p = prior[s - 1];
+      var zeroFrom = (p != null && p.v === 0) ? xMin - step : null;
+      for (var i = 0; i <= ts.length; i++) {
+        if (i < ts.length && isNaN(v[i])) continue;
+        var end = i < ts.length ? ts[i] : xMax;
+        if (zeroFrom != null) {
+          for (var t = zeroFrom + step; t < end; t += step) {
+            (add[t] = add[t] || {})[s] = true;
+          }
+        }
+        if (i < ts.length) zeroFrom = v[i] === 0 ? ts[i] : null;
+      }
+    }
+    var extra = Object.keys(add).map(Number).filter(function(t) {
+      return t >= xMin;
+    });
+    if (!extra.length) return aligned;
+    var idx = {};
+    for (var i = 0; i < ts.length; i++) idx[ts[i]] = i;
+    var allTs = Array.prototype.slice.call(ts);
+    extra.forEach(function(t) { if (!(t in idx)) allTs.push(t); });
+    allTs.sort(function(a, b) { return a - b; });
+    var out = [new Float64Array(allTs)];
+    for (var s = 1; s < aligned.data.length; s++) {
+      var col = new Float64Array(allTs.length);
+      for (var i = 0; i < allTs.length; i++) {
+        var t = allTs[i];
+        var v = (t in idx) ? aligned.data[s][idx[t]] : NaN;
+        if (isNaN(v) && add[t] && add[t][s]) v = 0;
+        col[i] = v;
+      }
+      out.push(col);
+    }
+    aligned.data = out;
+    aligned.tMin = allTs[0];
+    aligned.tMax = allTs[allTs.length - 1];
+    return aligned;
   }
 
   // Downsample aligned data arrays by averaging into fixed-size time buckets.
@@ -975,8 +1041,11 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
 
     var aligned = buildAligned(series, seriesKeys, xMin);
     if (!aligned) { el.style.display = 'none'; return; }
-    if (interval >= 7*86400) aligned = downsampleAligned(aligned, 3600);
-    else if (interval >= 24*3600) aligned = downsampleAligned(aligned, 1800);
+    var bucket = interval >= 7*86400 ? 3600 : interval >= 24*3600 ? 1800 : 0;
+    if (bucket) {
+      densifyZeros(aligned, bucket, xMin, xMax);
+      aligned = downsampleAligned(aligned, bucket);
+    }
     extendToEdges(aligned, xMin, xMax);
 
     var xFmt = interval > 2*86400 ? fmtDateSplits : fmtTimeSplits;
@@ -1677,8 +1746,11 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
   function emaSmooth(arr, alpha) {
     var out = new Float64Array(arr.length);
     var prev = NaN;
+    var last = arr.length - 1;  // no smoothed value past the last sample
+    while (last >= 0 && isNaN(arr[last])) last--;
     for (var i = 0; i < arr.length; i++) {
       var v = arr[i];
+      if (i > last) { out[i] = NaN; continue; }
       if (isNaN(v)) { out[i] = prev; continue; }
       if (isNaN(prev)) { prev = v; out[i] = v; continue; }
       prev = alpha * v + (1 - alpha) * prev;
@@ -1719,17 +1791,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     var aligned = buildAligned(clean, allKeys, xMin);
     if (!aligned) { el.style.display = 'none'; return; }
     aligned = downsampleAligned(aligned, 3600);
-    var leftPad = aligned.data[0][0] > xMin;
     extendToEdges(aligned, xMin, xMax);
-    // extendToEdges pads the left edge with 0 for a series with no
-    // earlier sample: right for CPU counts, wrong for a rate. Leave
-    // the rate lines to start at their first point.
-    if (leftPad) {
-      pctKeys.forEach(function(k, j) {
-        if (aligned.lastBefore[cpusKeys.length + j] == null)
-          aligned.data[cpusKeys.length + 1 + j][0] = NaN;
-      });
-    }
 
     // Stack: other(bottom) + analysis + production + tier0(top)
     // Data order: [ts, Tier0, Prod, Ana, Other, FailRate, CPUEff, ProcEff]
@@ -1744,6 +1806,12 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     var cumTier0 = new Float64Array(n);
     var cpusMax = 1;
     for (var i = 0; i < n; i++) {
+      if (isNaN(other[i]) && isNaN(ana[i]) && isNaN(prod[i]) &&
+          isNaN(tier0[i])) {
+        // edge point with no data (see extendToEdges), not a 0 stack
+        cumOther[i] = cumAna[i] = cumProd[i] = cumTier0[i] = NaN;
+        continue;
+      }
       cumOther[i] = (other[i] || 0);
       cumAna[i] = cumOther[i] + (ana[i] || 0);
       cumProd[i] = cumAna[i] + (prod[i] || 0);
@@ -1928,11 +1996,20 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
       var cum = {};
       var prev = null;
       var maxV = 1;
+      // Edge points where no category has data stay empty (see
+      // extendToEdges) instead of stacking to 0.
+      var empty = new Uint8Array(n);
+      for (var i = 0; i < n; i++) {
+        empty[i] = stackOrder.every(function(cat) {
+          return !rawArrays[cat] || isNaN(rawArrays[cat][i]);
+        }) ? 1 : 0;
+      }
       stackOrder.forEach(function(cat) {
         var arr = rawArrays[cat];
         var c = new Float64Array(n);
         var show = visibleSet ? visibleSet.has(cat) : true;
         for (var i = 0; i < n; i++) {
+          if (empty[i]) { c[i] = NaN; continue; }
           c[i] = (prev ? prev[i] : 0) + (show && arr ? (arr[i] || 0) : 0);
           if (c[i] > maxV) maxV = c[i];
         }
@@ -2241,7 +2318,10 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
       var keys = [panel.cpusKey, panel.jobsKey];
       var aligned = buildAligned(series, keys, xMin);
       if (!aligned) { el.style.display = 'none'; return; }
-      if (interval >= 24*3600 && interval < 7*86400) aligned = downsampleAligned(aligned, 1800);
+      if (interval >= 24*3600 && interval < 7*86400) {
+        densifyZeros(aligned, 1800, xMin, xMax);
+        aligned = downsampleAligned(aligned, 1800);
+      }
       extendToEdges(aligned, xMin, xMax);
 
       var timestamps = aligned.data[0];

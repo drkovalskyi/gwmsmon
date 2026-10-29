@@ -15,6 +15,7 @@ from gwmsmon.state import (
     HOURLY_RES_SECONDS,
     RETENTION_MARGIN_SECONDS,
     State,
+    _downsample_hourly,
 )
 
 
@@ -141,3 +142,51 @@ def test_maintenance_keeps_margin_past_chart_window():
     assert any(abs(t - in_margin) <= 3600 for t in pts["t"])
     assert 2 in pts["v"]
     assert 3 in pts["v"]
+
+
+# --- zeros are measurements, not gaps ---
+
+def test_downsample_hourly_keeps_zero_stretch():
+    # active 10:00-10:40, silent (closing 0 at 10:45) until an opening
+    # 0 at 13:55, active again from 14:00. Averaging the zeros into
+    # their hours used to leave no 0 between the two active hours.
+    h = 10 * 3600
+    t = [h, h + 600, h + 1200, h + 1800, h + 2400, h + 2700,
+         h + 4 * 3600 - 300, h + 4 * 3600, h + 4 * 3600 + 300]
+    v = [10, 10, 10, 10, 10, 0, 0, 20, 20]
+    out_t, out_v = _downsample_hourly(t, v)
+    assert out_v == [10, 0, 0, 20]
+    assert out_t[1:3] == [h + 2700, h + 4 * 3600 - 300]
+    assert out_t[0] < out_t[1] and out_t[2] < out_t[3]
+
+
+def test_downsample_hourly_idempotent():
+    t, v = _downsample_hourly([0, 300, 900, 4000], [4, 6, 0, 2])
+    assert _downsample_hourly(t, v) == (t, v)
+
+
+def test_restore_resumes_closing_zeros(tmp_path):
+    # A key active at the last cycle before a restart and gone in the
+    # first one after it gets its closing 0, as on any other cycle.
+    import configparser
+    cfg = configparser.ConfigParser()
+    for view in ("prodview", "analysisview", "globalview",
+                 "poolview", "factoryview"):
+        cfg.add_section(view)
+        (tmp_path / view).mkdir()
+        cfg.set(view, "basedir", str(tmp_path / view))
+    s = State()
+    s._ts_append("prodview", "request:wf1", {"Running": 5}, 1000)
+    s._ts_append("prodview", "request:wf2", {"Running": 3}, 1000)
+    s._ts_close_silent(1000)
+    s.flush_timeseries(cfg)
+
+    r = State()
+    r.restore(cfg)
+    assert r._ts_prev_now == 1000
+    r._ts_views_updated.clear()
+    r._ts_append("prodview", "request:wf2", {"Running": 3}, 1300)
+    r._ts_close_silent(1300)
+    pts = _series(r, "prodview", "request:wf1", "Running")
+    assert pts["t"] == [1000, 1300]
+    assert pts["v"] == [5, 0]

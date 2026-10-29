@@ -3515,6 +3515,15 @@ class State:
         total = sum(len(e) for v in self.timeseries.values()
                     for e in v.values())
         log.info("restored %d time-series entities", total)
+        # Last cycle before the restart, so the first cycle after it
+        # records closing and opening zeros (_ts_close_silent,
+        # _ts_append). With 0 a key that went silent across a restart
+        # kept its last non-zero value until it next became active,
+        # and charts bridged the zero stretch at that value.
+        self._ts_prev_now = max(
+            (pts["t"][-1] for v in self.timeseries.values()
+             for e in v.values() for pts in e.values() if pts["t"]),
+            default=0)
 
         self.restore_exit_code_state(cfg)
 
@@ -3585,21 +3594,28 @@ def _remove_exit_code_files(dirpath, older_than=None):
 
 
 def _downsample_hourly(t_arr, v_arr):
-    """Average points into hourly buckets. Returns (out_t, out_v) lists."""
-    if not t_arr:
-        return [], []
+    """Average points into hourly buckets. Returns (out_t, out_v) lists.
+
+    Zeros are kept as they are. Storage is sparse: a 0 marks where a
+    series went silent or is about to resume, and the cycles between
+    have no samples. Averaging those zeros into their hours hid whole
+    zero stretches; charts then bridged them at the hour averages.
+    Each hour's non-zero points become one point at their mean time,
+    which keeps it on the right side of the zeros in that hour."""
+    zeros = [(t, 0) for t, v in zip(t_arr, v_arr) if v == 0]
+    zero_ts = {t for t, _ in zeros}
     buckets = {}
-    for i in range(len(t_arr)):
-        hour = t_arr[i] // 3600 * 3600
-        if hour not in buckets:
-            buckets[hour] = []
-        buckets[hour].append(v_arr[i])
-    out_t, out_v = [], []
-    for hour in sorted(buckets):
-        vals = buckets[hour]
-        out_t.append(hour)
-        out_v.append(round(sum(vals) / len(vals), 1))
-    return out_t, out_v
+    for t, v in zip(t_arr, v_arr):
+        if v != 0:
+            buckets.setdefault(t // 3600 * 3600, []).append((t, v))
+    out = list(zeros)
+    for pts in buckets.values():
+        t = int(round(sum(t for t, _ in pts) / len(pts)))
+        while t in zero_ts:
+            t += 1
+        out.append((t, round(sum(v for _, v in pts) / len(pts), 1)))
+    out.sort()
+    return [t for t, _ in out], [v for _, v in out]
 
 
 def _atomic_pickle(path, data):

@@ -303,6 +303,8 @@ details.section:not([open]) > summary h2::before {
   overflow: hidden;
   box-shadow: 0 1px 3px var(--shadow);
   font-size: 13px;
+  /* fixed-width digits so numbers line up in columns */
+  font-variant-numeric: tabular-nums;
 }
 
 .data-table th {

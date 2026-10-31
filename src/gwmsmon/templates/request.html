@@ -157,8 +157,11 @@
     </tbody>
   </table>
 
-  {% if exit_codes.get('annotated') %}
-  <h3 style="margin:12px 0 6px;font-size:13px;color:var(--text-th)">Exit Codes (last 3h)</h3>
+  {# 7d like the Sites and Subtasks tables and the failed-jobs list the
+     counts link to; a workflow's last 3h is often all successes. #}
+  {% set codes_7d = wins.get('7d', {}).get('annotated', []) %}
+  {% if codes_7d|rejectattr('code', 'equalto', '0')|list %}
+  <h3 style="margin:12px 0 6px;font-size:13px;color:var(--text-th)">Exit Codes (last 7d)</h3>
   <table class="data-table compact sortable" data-sort-default="2:desc">
     <thead><tr>
       <th data-sort="num">Exit Code</th>
@@ -166,7 +169,7 @@
       <th data-sort="num">Count</th>
     </tr></thead>
     <tbody>
-    {% for entry in exit_codes.annotated %}
+    {% for entry in codes_7d %}
     {% if entry.code != '0' %}
     <tr>
       <td><a href="/{{ view }}/exitcode/{{ entry.code }}">{{ entry.code }}</a></td>

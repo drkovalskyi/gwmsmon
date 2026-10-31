@@ -200,3 +200,27 @@ def test_group_detail_uses_only_matching_group_counts(tmp_path):
     assert "crabtw" in body
     assert "<td>7</td>" not in body, \
         "regression: group page summed all user jobs across groups"
+
+
+def test_request_page_exit_codes_use_7d(client, tmp_path):
+    # Last 3h all successes, failures earlier in the week: the table
+    # lists the 7d failures, matching the 7d Sites/Subtasks columns.
+    import json
+    req_dir = tmp_path / "prodview" / "ReReco-2024"
+    req_dir.mkdir(exist_ok=True)
+    (req_dir / "exit_codes.json").write_text(json.dumps({
+        "codes": {"0": 5}, "total": 5, "failures": 0, "failure_rate": 0,
+        "windows": {
+            "3h": {"codes": {"0": 5}, "total": 5, "failures": 0,
+                   "failure_rate": 0},
+            "24h": {"codes": {"0": 9}, "total": 9, "failures": 0,
+                    "failure_rate": 0},
+            "7d": {"codes": {"0": 9, "8028": 3}, "total": 12,
+                   "failures": 3, "failure_rate": 0.25},
+        },
+    }))
+    html = client.get("/prodview/request/ReReco-2024").get_data(
+        as_text=True)
+    assert "Exit Codes (last 7d)" in html
+    assert "Exit Codes (last 3h)" not in html
+    assert "code=8028" in html

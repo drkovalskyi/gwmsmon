@@ -615,6 +615,12 @@ class State:
         # opening/closing zeros around silent gaps in sparse series.
         self._ts_prev_now = 0
         self._ts_views_updated = set()
+        # Per-view workflows whose detail.json the last flush_snapshot
+        # wrote; None before the first flush after startup.
+        self._detail_live = None
+        # Newest time-series sample restored at startup (the last cycle
+        # before the restart), 0 without restored data.
+        self._restored_last_cycle = 0
 
     def update(self, jobs, summary_ads, factory_data, accounting_ads=None,
                unclaimed_by_tier=None):
@@ -3068,6 +3074,7 @@ class State:
         if not snap:
             return
 
+        detail_live = {}
         for view in ("prodview", "analysisview", "globalview"):
             basedir = cfg.get(view, "basedir")
             if not os.path.isdir(basedir):
@@ -3262,6 +3269,26 @@ class State:
                         si = site_index.setdefault(site_name, {})
                         si[req] = dict(counts)
 
+            # Workflows that left the queue since the last flush: their
+            # detail.json kept the counts of their last active cycle, so
+            # pages showed running jobs for workflows finished weeks
+            # before. Zero the counts; names and metadata stay. After a
+            # restart, the previous set is the files the last cycle
+            # before it wrote.
+            live = {req for req in wf_source if _safe_name(req)}
+            if self._detail_live is not None:
+                ended = self._detail_live.get(view, set()) - live
+            elif self._restored_last_cycle:
+                ended = _details_written_since(
+                    basedir, self._restored_last_cycle - 600) - live
+            else:
+                ended = set()
+            for req in ended:
+                _zero_detail(os.path.join(
+                    basedir, req.replace("/", os.sep), "detail.json"),
+                    self.updated)
+            detail_live[view] = live
+
             # Write per-site detail files
             site_dir = os.path.join(basedir, "_sites")
             if site_index:
@@ -3398,6 +3425,8 @@ class State:
                     "entries": site_data.get("entries", {}),
                 })
 
+        self._detail_live = detail_live
+
     def flush_timeseries(self, cfg, progress=None):
         """Write time-series JSON files to disk.
 
@@ -3524,6 +3553,7 @@ class State:
             (pts["t"][-1] for v in self.timeseries.values()
              for e in v.values() for pts in e.values() if pts["t"]),
             default=0)
+        self._restored_last_cycle = self._ts_prev_now
 
         self.restore_exit_code_state(cfg)
 
@@ -3567,6 +3597,61 @@ class State:
                     n_stale += _remove_exit_code_files(path, stale)
         if n_stale:
             log.info("removed %d stale exit-code files", n_stale)
+
+
+def zero_live_counts(tree):
+    """Copy of a snapshot subtree (detail.json "subtasks" or "sites")
+    with every count set to 0; keys starting with "_" (priority,
+    metadata, debug) are kept as they are."""
+    out = {}
+    for k, v in tree.items():
+        if isinstance(k, str) and k.startswith("_"):
+            out[k] = v
+        elif isinstance(v, dict):
+            out[k] = zero_live_counts(v)
+        elif isinstance(v, (int, float)) and not isinstance(v, bool):
+            out[k] = 0
+        else:
+            out[k] = v
+    return out
+
+
+def _zero_detail(path, updated):
+    """Rewrite the detail.json of a workflow that left the queue with
+    all live counts 0."""
+    try:
+        with open(path) as f:
+            detail = json.load(f)
+    except (OSError, ValueError):
+        return
+    _atomic_json(path, {
+        "updated": updated,
+        "subtasks": zero_live_counts(detail.get("subtasks", {})),
+        "sites": zero_live_counts(detail.get("sites", {})),
+    })
+
+
+def _details_written_since(basedir, since):
+    """Workflow names ("<wf>", "<user>/<task>", "<owner>") whose
+    detail.json in basedir was written at or after `since`."""
+    names = set()
+    for entry in os.scandir(basedir):
+        if (not entry.is_dir() or entry.name.startswith("_")
+                or entry.name == "timeseries"):
+            continue
+        paths = [(entry.name, entry.path)]
+        try:
+            paths += [(entry.name + "/" + sub.name, sub.path)
+                      for sub in os.scandir(entry.path) if sub.is_dir()]
+        except FileNotFoundError:
+            continue
+        for name, path in paths:
+            try:
+                if os.stat(os.path.join(path, "detail.json")).st_mtime >= since:
+                    names.add(name)
+            except FileNotFoundError:
+                pass
+    return names
 
 
 def _remove_exit_code_files(dirpath, older_than=None):

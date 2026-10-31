@@ -16,7 +16,7 @@ from flask import (Flask, abort, render_template, redirect, request,
 
 from gwmsmon import config
 from gwmsmon.exitcodes import describe as _describe_exit_code
-from gwmsmon.state import EXIT_CODE_STATE_FILE, eos_log_dir
+from gwmsmon.state import EXIT_CODE_STATE_FILE, eos_log_dir, zero_live_counts
 
 log = logging.getLogger(__name__)
 
@@ -653,6 +653,10 @@ def create_app(config_path="/etc/gwmsmon.conf"):
         # Subtask keys are full paths like /{request}/{task}
         # Try the URL value as-is, then with /{name}/ prefix
         all_subtasks = detail.get("subtasks", {})
+        if name not in _load_json(basedir, "totals.json").get(
+                "workflows", {}):
+            # Inactive workflow: counts are its last active cycle's
+            all_subtasks = zero_live_counts(all_subtasks)
         st_data = all_subtasks.get(subtask)
         if not st_data:
             st_data = all_subtasks.get("/" + name + "/" + subtask)
@@ -727,18 +731,21 @@ def create_app(config_path="/etc/gwmsmon.conf"):
         workflows = totals_data.get("workflows", {})
         req_dir = _safe_path(basedir, name.replace("/", os.sep))
 
+        detail = _load_json(req_dir, "detail.json")
         if name in workflows:
             subtasks = workflows[name]
         else:
-            # Inactive workflow — load from detail.json if it exists
-            detail_check = _load_json(req_dir, "detail.json")
-            if not detail_check:
+            # Inactive workflow (no jobs in the queue): load it from
+            # detail.json, whose counts may still be those of its last
+            # active cycle. Live counts are 0.
+            if not detail:
                 abort(404)
-            subtasks = detail_check.get("subtasks", {})
+            detail = {"subtasks": zero_live_counts(
+                detail.get("subtasks", {})), "sites": {}}
+            subtasks = detail["subtasks"]
         exit_codes = _annotate_exit_codes(
             _load_json(req_dir, "exit_codes.json"))
         site_exit_codes = exit_codes.get("sites", {}) if exit_codes else {}
-        detail = _load_json(req_dir, "detail.json")
 
         summary = _load_json(basedir, "summary.json")
         updated = summary.get("updated", 0)

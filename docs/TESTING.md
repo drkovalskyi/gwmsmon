@@ -21,6 +21,7 @@ installed — `tests/conftest.py` installs an in-process stub for the
 | Unit | `tests/test_status_history.py` | Multi-tier binning, flush, prune, restore round-trip. |
 | Integration | `tests/test_state_aggregate.py` | Feeds synthetic job dicts through `State.update` + `State.flush_snapshot`, asserts shape of every view's snapshot, tool detection (Kraken, CRAB), atomic JSON write, missing-basedir tolerance. |
 | Smoke | `tests/test_web_smoke.py` | Flask test client GETs every overview/sites/status route against a tmpdir snapshot; checks 200 + security headers. |
+| Integration | `tests/test_mcp.py` | MCP server: protocol (initialize, tools/list, errors) and each tool against a tmpdir snapshot from `State`; special jobs apart in the collector's files. |
 | Static | `tests/test_projection.py` | AST scan: every field in `JOB_PROJECTION` (in `query.py`) must be read in `state.py`. Catches the failure mode "we fetch a field nobody uses" or "we use a field nobody fetches". |
 
 ## Pre-deploy validation

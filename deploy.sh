@@ -12,7 +12,7 @@
 #   2. Clears __pycache__ so new code is picked up
 #   3. (--canary only) runs gwmsmon-collect --check against the live pool
 #   4. With --restart: stops services, installs unit files, starts services,
-#      verifies health
+#      verifies health (collector, web, MCP server)
 
 set -euo pipefail
 
@@ -49,7 +49,7 @@ ssh "$HOST" "find $REMOTE_SRC -type d -name __pycache__ -exec rm -rf {} + 2>/dev
 echo "==> Sync complete"
 
 if [ "$RESTART" = false ]; then
-  echo "Use --restart to restart collector and web"
+  echo "Use --restart to restart collector, web and MCP server"
   exit 0
 fi
 
@@ -79,22 +79,22 @@ fi
 # --- 4. Stop services and kill orphans ---
 echo "==> Stopping services"
 ssh "$HOST" bash <<'STOP'
-sudo systemctl stop gwmsmon-collect gwmsmon-web 2>/dev/null || true
+sudo systemctl stop gwmsmon-collect gwmsmon-web gwmsmon-mcp 2>/dev/null || true
 
 # Kill ANY orphan gwmsmon processes (from old setsid deploys)
-orphans=$(pgrep -u gwmsmon -f 'gwmsmon\.(collector|web)' || true)
+orphans=$(pgrep -u gwmsmon -f 'gwmsmon\.(collector|web|mcp)' || true)
 if [ -n "$orphans" ]; then
   echo "  Killing orphan PIDs: $orphans"
   kill -9 $orphans 2>/dev/null || true
   sleep 1
 fi
 
-# Release port 5000 if still held
-sudo fuser -k 5000/tcp 2>/dev/null || true
+# Release ports 5000 (web) and 5001 (MCP) if still held
+sudo fuser -k 5000/tcp 5001/tcp 2>/dev/null || true
 sleep 1
 
 # Verify clean
-remaining=$(pgrep -u gwmsmon -f 'gwmsmon\.(collector|web)' || true)
+remaining=$(pgrep -u gwmsmon -f 'gwmsmon\.(collector|web|mcp)' || true)
 if [ -n "$remaining" ]; then
   echo "  ERROR: processes still running: $remaining"
   exit 1
@@ -106,7 +106,7 @@ STOP
 echo "==> Installing service files"
 ssh "$HOST" bash <<INSTALL
 RELOAD=false
-for svc in gwmsmon-collect gwmsmon-web; do
+for svc in gwmsmon-collect gwmsmon-web gwmsmon-mcp; do
   if ! diff -q "$REMOTE_BASE/systemd/\$svc.service" "/etc/systemd/system/\$svc.service" >/dev/null 2>&1; then
     echo "  Updating \$svc.service"
     sudo cp "$REMOTE_BASE/systemd/\$svc.service" "/etc/systemd/system/\$svc.service"
@@ -117,6 +117,9 @@ if [ "\$RELOAD" = true ]; then
   echo "  Reloading systemd daemon"
   sudo systemctl daemon-reload
 fi
+for svc in gwmsmon-collect gwmsmon-web gwmsmon-mcp; do
+  sudo systemctl is-enabled --quiet \$svc || sudo systemctl enable --quiet \$svc
+done
 INSTALL
 
 # --- 6. Start services ---
@@ -124,6 +127,7 @@ echo "==> Starting services"
 ssh "$HOST" bash <<'START'
 sudo systemctl start gwmsmon-collect
 sudo systemctl start gwmsmon-web
+sudo systemctl start gwmsmon-mcp
 START
 
 # --- 7. Verify ---
@@ -144,6 +148,13 @@ else
   sudo journalctl -u gwmsmon-web -n 20 --no-pager
   ok=false
 fi
+if sudo systemctl is-active --quiet gwmsmon-mcp; then
+  echo "  mcp: active"
+else
+  echo "  ERROR: mcp not running"
+  sudo journalctl -u gwmsmon-mcp -n 20 --no-pager
+  ok=false
+fi
 [ "$ok" = true ] || exit 1
 VERIFY
 
@@ -160,6 +171,13 @@ for path in /prodview/ /analysisview/ /globalview/ /poolview/ /factoryview/ /sta
     fail=1
   fi
 done
+mcp_init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"deploy","version":"1"}}}'
+if ssh "$HOST" "curl -s -H 'Content-Type: application/json' -d '$mcp_init' http://127.0.0.1:5001/mcp" | grep -q '"protocolVersion"'; then
+  echo "  /mcp OK"
+else
+  echo "  WARNING: /mcp did not answer initialize"
+  fail=1
+fi
 if [ "$fail" = 1 ]; then
   echo "==> Deploy completed with health-check warnings"
   exit 1

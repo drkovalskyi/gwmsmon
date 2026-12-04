@@ -324,6 +324,13 @@ _PRIO_THRESHOLDS = [
 ]
 
 
+# WMAgent puts its special jobs ahead of main (processing) jobs by
+# adding an offset times this to the request's priority: 1 for Cleanup,
+# 2 for LogCollect, 4 for Merge. So they are all in B0, whatever the
+# request's priority, and JobPrio modulo this is the request's.
+SPECIAL_JOB_PRIO = 10_000_000
+
+
 def _prio_block(job_prio):
     """Map a JobPrio value to a priority block name."""
     if job_prio is None:
@@ -799,6 +806,8 @@ class State:
                 "totals": _zero_counts(),
                 "priorities": {},
                 "site_priorities": {},
+                # {site: {request priority: running cores}}, main jobs
+                "site_main_prio": {},
                 "schedds": {},
                 # Transient: per-site idle pressure accumulator.
                 # Merged into "sites" after the per-job loop.
@@ -952,17 +961,27 @@ class State:
                 p["UniqueCpusPend"] += cpus
 
         # per-site priority (running only — for site detail priority chart)
+        job_prio_val = job.get("JobPrio") or 0
         if site and status == 2:
             sp = _ensure(view["site_priorities"], site, prio)
             sp.setdefault("CpusInUse", 0)
             sp["CpusInUse"] += cpus
+            # Special jobs apart, and main jobs by their request's
+            # priority: what runs instead of high-priority work compares
+            # main jobs only, and B0 holds every special job (MCP).
+            if job_prio_val >= SPECIAL_JOB_PRIO:
+                sp = _ensure(view["site_priorities"], site, "Special")
+                sp["CpusInUse"] = sp.get("CpusInUse", 0) + cpus
+            else:
+                mp = _ensure(view["site_main_prio"], site)
+                p_key = int(job_prio_val)
+                mp[p_key] = mp.get(p_key, 0) + cpus
 
         # per-request priority tracking
         req_prio = _ensure(view["workflows"], request, "_priority")
         req_prio.setdefault("_jobs", {})
         req_prio["_jobs"].setdefault(prio, 0)
         req_prio["_jobs"][prio] += 1
-        job_prio_val = job.get("JobPrio") or 0
         if "_min" not in req_prio or job_prio_val < req_prio["_min"]:
             req_prio["_min"] = job_prio_val
 
@@ -2885,10 +2904,20 @@ class State:
                         now)
         for req, subtasks in snap["prodview"]["workflows"].items():
             req_totals = _zero_counts()
+            special_run = special_idle = 0
             for st_name, sites in subtasks.items():
                 summary = sites.get("Summary", {})
-                for k in req_totals:
+                for k in _ZERO_KEYS:
                     req_totals[k] += summary.get(k, 0)
+                # Special jobs' cores apart, so the MCP can tell since
+                # when main jobs are held back. A subtask is all special
+                # jobs or none.
+                if (summary and sites.get("_priority", {}).get("_min", 0)
+                        >= SPECIAL_JOB_PRIO):
+                    special_run += summary.get("CpusInUse", 0)
+                    special_idle += summary.get("CpusPending", 0)
+            req_totals["SpecialCpusInUse"] = special_run
+            req_totals["SpecialCpusPending"] = special_idle
             self._ts_append("prodview", f"request:{req}", req_totals, now)
         # Per-site CPU breakdown by accounting category
         site_cpus_cat = snap.get("_site_cpus_cat", {})
@@ -3156,6 +3185,20 @@ class State:
             }
             if view == "prodview":
                 summary_out["priorities"] = view_data.get("priorities", {})
+                # Running cores at each site: special jobs, and main
+                # jobs by request priority (for the MCP)
+                main_prio = view_data.get("site_main_prio", {})
+                sp_out = {}
+                for site_name in (set(main_prio)
+                                  | set(view_data.get("site_priorities", {}))):
+                    sp_out[site_name] = {
+                        "special": view_data["site_priorities"].get(
+                            site_name, {}).get("Special", {}).get(
+                            "CpusInUse", 0),
+                        "main": main_prio.get(site_name, {}),
+                    }
+                _atomic_json(os.path.join(basedir, "site_priorities.json"),
+                             {"updated": self.updated, "sites": sp_out})
             _atomic_json(os.path.join(basedir, "summary.json"), summary_out)
 
             # Fairshare JSON for globalview

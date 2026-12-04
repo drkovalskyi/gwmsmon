@@ -22,6 +22,7 @@ test = [
 [project.scripts]
 gwmsmon-collect = "gwmsmon.collector:main"
 gwmsmon-web = "gwmsmon.web:main"
+gwmsmon-mcp = "gwmsmon.mcp:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

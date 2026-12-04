@@ -6,12 +6,14 @@
 |---------|-------------|------|
 | gwmsmon-collect | HTCondor pool data collector | — |
 | gwmsmon-web | Flask web application | 5000 (localhost) |
+| gwmsmon-mcp | MCP server, at `:8443/mcp` (CERN only) | 5001 (localhost) |
 | httpd | Apache reverse proxy + SSO | 80, 443 |
 
 ```bash
-sudo systemctl status gwmsmon-collect gwmsmon-web httpd
+sudo systemctl status gwmsmon-collect gwmsmon-web gwmsmon-mcp httpd
 sudo journalctl -u gwmsmon-collect -f   # collector logs
 sudo journalctl -u gwmsmon-web -f       # web logs
+sudo journalctl -u gwmsmon-mcp -f       # MCP server logs, one line per tool call
 ```
 
 ## Deployment
@@ -53,6 +55,7 @@ factory_urls = <label>=<url>,<label>=<url>
 | File | Purpose |
 |------|---------|
 | `gwmsmon.conf` | Reverse proxy, static file aliases, SSO Location directive |
+| `gwmsmon-mcp.conf` | Port 8443: TLS VirtualHost for the MCP server only, no SSO |
 | `oidc-gwmsmon.conf` | OIDC provider config (contains client secret, chmod 640) |
 | `ssl.conf` | TLS VirtualHost (port 443), Let's Encrypt certificate |
 
@@ -97,6 +100,49 @@ sudo journalctl -u certbot-renew          # renewal runs
 The certificate covers `cms-gwmsmon.cern.ch` and `vocms860.cern.ch`, so the
 redirect from `https://vocms860.cern.ch` to `cms-gwmsmon.cern.ch` works
 without a certificate warning.
+
+## MCP Server
+
+`gwmsmon-mcp` (`src/gwmsmon/mcp.py`) answers MCP clients at
+`https://cms-gwmsmon.cern.ch:8443/mcp`, from CERN only and with no sign-in: CERN's perimeter
+firewall opens 80 and 443 to vocms860, not 8443. The pages and their SSO stay on 443, which
+does not serve `/mcp`. It reads prodview's files, keeps nothing and writes nothing. Its tools
+are for the Ops Console and for people in P&R and Computing Operations (`spec-gwmsmon-mcp.md`).
+
+| Tool | Answers |
+|------|---------|
+| `held_back(min_priority=110000, max_running_share=0.05, min_hours=0, limit=30)` | High-priority requests with idle jobs and little running: since when, their sites, the lower-priority cores running there |
+| `workflow(name, hours=24)` | One request: subtasks, sites, job configurations, history |
+| `site(site)` | One site: running cores by priority and category, the requests that run or wait there |
+| `pool(hours=24)` | Production as a whole: now, by priority, averages, history |
+
+Main (processing) jobs and special jobs (Merge, Cleanup, LogCollect, `JobPrio` of 10,000,000
+and more) are kept apart throughout. The transport is MCP's Streamable HTTP, stateless, JSON
+answers only (GET gives 405). It is written out in the module because the MCP Python SDK needs
+Python 3.10 and RHEL9 runs 3.9.
+
+What the collector writes for it (since 2026-12-04):
+- `prodview/site_priorities.json`: running cores at each site, special jobs and main jobs by
+  request priority
+- series `site_priority_<site>_Special`, and `SpecialCpusInUse` / `SpecialCpusPending` in each
+  request's series. Before 2026-12-04 the request series count special jobs with main jobs.
+
+Apache (`/etc/httpd/conf.d/gwmsmon-mcp.conf`, server-managed): `Listen 8443`, a TLS
+VirtualHost with the Let's Encrypt certificate that denies everything but `/mcp`. Its
+`ProxyPass` is inside `<Location /mcp>`, because a server-wide `ProxyPass` (the `ProxyPass /` to
+the web application in `gwmsmon.conf`) is matched before a VirtualHost's own.
+
+Firewall: the VM's nftables rules come from Puppet (hostgroup `vocms/gwmsmon`, class
+`hg_vocms::gwmsmon::firewall` in `it-puppet-hostgroup-vocms`), which opens 80, 443 and, for the
+MCP server, 8443 (`nftables::rule{'default_in-mcp'}`); 22 comes from the base configuration.
+Ports opened by hand with `nft` are lost at the next Puppet change to the rules or a reboot.
+
+```bash
+curl -s -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pool","arguments":{"hours":1}}}' \
+  https://cms-gwmsmon.cern.ch:8443/mcp
+# from outside CERN this must time out
+```
 
 ## EOS Log Access
 

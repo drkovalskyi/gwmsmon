@@ -524,6 +524,10 @@ Each job-level view produces:
 | `{site}/summary.json`        | Per-site request breakdown              |
 | `exit_codes.json`            | Overall exit code summary (top codes, failure rate) |
 
+Prodview also writes `site_priorities.json`: running cores at each site,
+special jobs (`JobPrio` of 10,000,000 and more) and main jobs by request
+priority, for the MCP server (6.4).
+
 Globalview additionally produces:
 - `poolview/summary.json` — scheduler health + UserSummary
 - `factoryview/fact_entries.json` — factory entry-to-site mapping
@@ -672,6 +676,16 @@ JavaScript is glue, not architecture.
 - Overview pages load fully from pre-computed data
 - Detail pages may have on-demand elements with acceptable delay
 - Light on client resources — no multi-megabyte JS bundles
+
+### 6.4 MCP Server
+
+`gwmsmon-mcp` (`src/gwmsmon/mcp.py`) serves read-only MCP tools over
+prodview's files at `https://cms-gwmsmon.cern.ch:8443/mcp`, reachable from
+CERN only, for the CMS Ops Console and for people in P&R and Computing
+Operations: `held_back`, `workflow`, `site` and `pool`. They return data, not
+verdicts; the console's checks and P&R's policy decide what is a problem.
+Requirements and design: `spec-gwmsmon-mcp.md`. Operations:
+`docs/OPERATIONS.md`, MCP Server.
 
 ---
 

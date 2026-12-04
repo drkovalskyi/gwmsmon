@@ -54,15 +54,49 @@ factory_urls = <label>=<url>,<label>=<url>
 |------|---------|
 | `gwmsmon.conf` | Reverse proxy, static file aliases, SSO Location directive |
 | `oidc-gwmsmon.conf` | OIDC provider config (contains client secret, chmod 640) |
-| `ssl.conf` | SSL certificate and VirtualHost |
+| `ssl.conf` | TLS VirtualHost (port 443), Let's Encrypt certificate |
 
 ### CERN SSO
 
 - OIDC client ID: `cms-gwmsmon`
 - Client registered at https://auth.cern.ch
 - Uses mod_auth_openidc with CERN Keycloak
-- CERN proxy terminates SSL; Apache injects `X-Forwarded-Proto: https`
+- TLS terminates in Apache on vocms860 (see TLS certificate below)
 - Currently: `Require valid-user` (e-group restriction via roles pending)
+
+### TLS certificate (Let's Encrypt)
+
+Apache on vocms860 terminates TLS itself: `cms-gwmsmon.cern.ch` is a DNS
+alias of vocms860 (no CERN proxy in front). Since 2026-12-04 the
+certificate comes from Let's Encrypt; before, a manually installed CERN CA
+certificate expired on 2026-11-25 because nothing renewed it.
+
+| Item | Location |
+|------|----------|
+| Certificate, key | `/etc/letsencrypt/live/cms-gwmsmon.cern.ch/{fullchain,privkey}.pem` (used by `ssl.conf`) |
+| Renewal settings | `/etc/letsencrypt/renewal/cms-gwmsmon.cern.ch.conf` (webroot `/var/www/acme`, ECDSA) |
+| Renewal job | `certbot-renew.timer` (twice daily; renews 30 days before expiry, certificates last 90) |
+| Reload after renewal | `/etc/letsencrypt/renewal-hooks/deploy/reload-httpd.sh` |
+| Old CERN CA files | `/etc/pki/tls/{certs,private}/cms-gwmsmon*`, copies in `/root/tls-backup-20261204/` |
+
+Validation is HTTP-01 on port 80, which needs:
+- port 80 open to the internet in the CERN firewall (it was closed in March
+  2026, when a first attempt timed out);
+- `/.well-known/acme-challenge/` served by Apache from `/var/www/acme`, ahead
+  of the SSO and the HTTPS redirect, and excluded from the Flask proxy
+  (`ProxyPass /.well-known/acme-challenge/ !` in `gwmsmon.conf`; without it
+  Flask answered 404).
+
+```bash
+sudo certbot certificates                 # expiry of the current certificate
+systemctl list-timers certbot-renew.timer # next renewal attempt
+sudo certbot renew --dry-run              # test renewal against the staging CA
+sudo journalctl -u certbot-renew          # renewal runs
+```
+
+The certificate covers `cms-gwmsmon.cern.ch` only; `https://vocms860.cern.ch`
+shows a name mismatch before its redirect, as it did with the CERN
+certificate.
 
 ## EOS Log Access
 

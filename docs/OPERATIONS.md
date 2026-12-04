@@ -94,9 +94,9 @@ sudo certbot renew --dry-run              # test renewal against the staging CA
 sudo journalctl -u certbot-renew          # renewal runs
 ```
 
-The certificate covers `cms-gwmsmon.cern.ch` only; `https://vocms860.cern.ch`
-shows a name mismatch before its redirect, as it did with the CERN
-certificate.
+The certificate covers `cms-gwmsmon.cern.ch` and `vocms860.cern.ch`, so the
+redirect from `https://vocms860.cern.ch` to `cms-gwmsmon.cern.ch` works
+without a certificate warning.
 
 ## EOS Log Access
 

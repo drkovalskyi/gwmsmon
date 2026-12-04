@@ -53,6 +53,13 @@ EXIT_CODE_BUCKET = 600              # 10-minute bucket resolution
 # history record is skipped when the job leaves the queue. Tier-0
 # schedds keep completed jobs 10 days.
 QUEUE_COMPLETED_KEEP = 14 * 86400
+# EOS log lookups for failed-job records (~0.3 ms each). A log usually
+# appears within hours of the failure and leaves the "recent" area after
+# ~3 days: look a new record up at once, re-check a missing log hourly
+# during the record's first day, a found one every 6h.
+LOG_RECHECK_MISSING = 3600
+LOG_RECHECK_MISSING_UNTIL = 86400
+LOG_RECHECK_FOUND = 6 * 3600
 EXIT_CODE_WINDOWS = {"3h": 3 * 3600, "24h": 86400, "7d": 7 * 86400}
 # Exit-code state for restart recovery, in the globalview basedir.
 # Pickled: the JSON dump of ~1.3M workflow buckets took ~260s per
@@ -224,6 +231,17 @@ def eos_log_dir(request_name):
         if request_name.startswith(prefix):
             return f"{EOS_LOG_BASE}/{subdir}"
     return f"{EOS_LOG_BASE}/PRODUCTION"
+
+
+def _log_check_due(rec, now):
+    """Whether a failed-job record's EOS log should be looked up now."""
+    checked = rec.get("log_checked")
+    if checked is None:
+        return True
+    if rec.get("has_log"):
+        return now - checked >= LOG_RECHECK_FOUND
+    return (now - rec.get("ts", 0) < LOG_RECHECK_MISSING_UNTIL
+            and now - checked >= LOG_RECHECK_MISSING)
 
 
 def _job_id(job):
@@ -1968,6 +1986,11 @@ class State:
             if os.path.isdir(basedir):
                 views_to_flush.append(view)
 
+        t_logs = time.perf_counter()
+        n_logs = self._check_failed_job_logs()
+        log.info("failed-job logs: %d EOS lookups in %.1fs", n_logs,
+                 time.perf_counter() - t_logs)
+
         # Taken before the children compute their own now_site, so the
         # next flush's window-edge range covers every edge they missed.
         flush_now_site = (
@@ -1995,6 +2018,39 @@ class State:
             self._dirty_wfs[v].clear()
         for v in self._dead_wfs:
             self._dead_wfs[v].clear()
+
+    def _check_failed_job_logs(self):
+        """Look up the EOS logs of failed-job records that are due (see
+        _log_check_due) and set has_log/log_mb/log_checked on them.
+
+        Runs in the parent before flush_exit_codes forks: the per-view
+        children used to look logs up, so their results were lost and
+        every record was looked up again each cycle (190K lookups, ~60s
+        of a 100s step, 2026-11-23). Returns the number of lookups."""
+        now = time.time()
+        n = 0
+        for sites in self.failed_job_records.values():
+            for wfs in sites.values():
+                for wf, records in wfs.items():
+                    eos_base = eos_log_dir(wf)
+                    for r in records:
+                        if not _log_check_due(r, now):
+                            continue
+                        task_short = r.get("task", "").rsplit("/", 1)[-1]
+                        eos_path = (f"{eos_base}/{wf}/{task_short}/"
+                                    f"{r.get('schedd', '')}-"
+                                    f"{r.get('jobid', 0)}-"
+                                    f"{r.get('retry', 0)}-log.tar.gz")
+                        try:
+                            sz = os.path.getsize(eos_path)
+                            r["has_log"] = True
+                            r["log_mb"] = round(sz / 1024 / 1024, 1)
+                        except OSError:
+                            r["has_log"] = False
+                            r.pop("log_mb", None)
+                        r["log_checked"] = now
+                        n += 1
+        return n
 
     def _flush_one_view(self, cfg, target_view):
         """Per-view body of flush_exit_codes. Called either directly or
@@ -2642,23 +2698,11 @@ class State:
                     "requests": wfs,
                 })
                 for wf, records in wfs.items():
-                    eos_base = eos_log_dir(wf)
                     for r in records:
-                        # Cache has_log + log_size on the record — only stat once
-                        if "has_log" not in r or ("has_log" in r and r["has_log"] and "log_mb" not in r):
-                            task_short = r.get("task", "").rsplit("/", 1)[-1]
-                            schedd = r.get("schedd", "")
-                            jobid = r.get("jobid", 0)
-                            retry = r.get("retry", 0)
-                            eos_path = (f"{eos_base}/{wf}/{task_short}/"
-                                        f"{schedd}-{jobid}-{retry}-log.tar.gz")
-                            try:
-                                sz = os.path.getsize(eos_path)
-                                r["has_log"] = True
-                                r["log_mb"] = round(sz / 1024 / 1024, 1)
-                            except OSError:
-                                r["has_log"] = False
+                        # has_log/log_mb: _check_failed_job_logs
                         rec = dict(r)
+                        rec.pop("log_checked", None)
+                        rec.setdefault("has_log", False)
                         rec["site"] = site
                         rec["request"] = wf
                         all_failed.append(rec)
@@ -2722,13 +2766,15 @@ class State:
             else:
                 return
 
-            # Keep only the shortest window of failed job records
-            cutoff_3h = int(time.time()) - EXIT_CODE_WINDOWS["3h"]
+            # Failed job records: the 7d kept at runtime. Restore used
+            # to cut them to the shortest window, so /prodview/failed
+            # lost up to a week of failures at every restart.
+            cutoff_7d = int(time.time()) - EXIT_CODE_WINDOWS["7d"]
             for view, sites in self.failed_job_records.items():
                 for site, wfs in list(sites.items()):
                     for wf, records in list(wfs.items()):
                         wfs[wf] = [r for r in records
-                                   if r.get("ts", 0) >= cutoff_3h]
+                                   if r.get("ts", 0) >= cutoff_7d]
                         if not wfs[wf]:
                             del wfs[wf]
                     if not wfs:

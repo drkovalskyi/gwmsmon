@@ -16,6 +16,7 @@ import multiprocessing as mp
 import time
 from concurrent.futures import (
     ProcessPoolExecutor,
+    TimeoutError as FuturesTimeoutError,
     as_completed,
 )
 from urllib.request import urlopen
@@ -124,6 +125,12 @@ HISTORY_PROJECTION = [
 # cap only matters if that record is gone (history wiped), when the
 # scan would otherwise read the schedd's entire history.
 HISTORY_MATCH_CAP = 200000
+
+# Deadline for all history and completed-job queries of one cycle
+# (normally 5-20s). A schedd call can block forever (the bindings set no
+# timeout): twice the cycle hung until the systemd watchdog killed the
+# collector an hour later (2026-11-04, 2026-11-19).
+HISTORY_PHASE_TIMEOUT = 300
 
 
 def get_schedds(pool, extra_collectors=None):
@@ -487,7 +494,8 @@ def _worker_query_completed(name, my_address, stype, projection, since):
 
 def query_history_parallel(schedd_info, watermarks, default_since=300,
                            projection=None, max_workers=8,
-                           completed_since=None):
+                           completed_since=None,
+                           timeout=HISTORY_PHASE_TIMEOUT):
     """Query all schedds history in parallel processes.
 
     schedd_info: list of (schedd_ad, schedd_name, schedd_type, health)
@@ -499,6 +507,10 @@ def query_history_parallel(schedd_info, watermarks, default_since=300,
         schedd's queue (see _worker_query_completed) that completed at
         or after this time. Skipped for schedds with no running, idle or
         held jobs, as in the queue query.
+
+    timeout: seconds for all queries together. Schedds that have not
+        answered by then are skipped like failed ones and their worker
+        processes killed.
 
     Returns (history_jobs, completed_jobs, new_watermarks).
     Failed schedd queries keep their old watermark.
@@ -519,58 +531,83 @@ def query_history_parallel(schedd_info, watermarks, default_since=300,
     failed_completed = []
     new_watermarks = {}
 
-    ctx = mp.get_context("fork")
-    with frozen_heap(), ProcessPoolExecutor(max_workers=max_workers,
-                                            mp_context=ctx) as pool:
-        futures = {}
-        completed_futures = {}
-        for ad, name, stype, health in schedd_info:
-            my_addr = classad_to_python(ad.get("MyAddress", ""))
-            if not my_addr:
-                log.warning("schedd %s has no MyAddress, skipping history",
-                            name)
-                failed.append(name)
-                continue
-            watermark = watermarks.get(name, now - default_since)
-            f = pool.submit(_worker_query_history,
-                            name, my_addr, stype, watermark, projection)
-            futures[f] = (name, watermark)
-            active = (health.get("TotalRunningJobs", 0)
-                      + health.get("TotalIdleJobs", 0)
-                      + health.get("TotalHeldJobs", 0))
-            if completed_since is not None and active:
-                f = pool.submit(_worker_query_completed, name, my_addr,
-                                stype, projection, completed_since)
-                completed_futures[f] = name
-
-        for f in as_completed(completed_futures):
-            name = completed_futures[f]
+    def collect(f, kind, name, watermark):
+        if kind == "completed":
             try:
                 jobs, _name = f.result()
                 completed_jobs.extend(jobs)
-                del jobs
             except Exception:
                 log.warning("failed to query completed jobs on schedd %s, "
                             "skipping", name, exc_info=True)
                 failed_completed.append(name)
+            return
+        try:
+            jobs, _name, newest = f.result()
+            if isinstance(watermark, str) and len(jobs) >= HISTORY_MATCH_CAP:
+                log.warning("history watermark %s not found on %s: read "
+                            "capped at %d records, some may be counted "
+                            "twice", watermark, name, HISTORY_MATCH_CAP)
+            all_jobs.extend(jobs)
+            new_watermarks[name] = _next_watermark(watermark, newest, now)
+        except Exception:
+            log.warning("failed to query history for schedd %s, skipping",
+                        name, exc_info=True)
+            failed.append(name)
+            if name in watermarks:
+                new_watermarks[name] = watermarks[name]
 
-        for f in as_completed(futures):
-            name, watermark = futures[f]
+    ctx = mp.get_context("fork")
+    stuck = []
+    with frozen_heap():
+        pool = ProcessPoolExecutor(max_workers=max_workers, mp_context=ctx)
+        try:
+            futures = {}  # future -> (kind, schedd name, watermark)
+            for ad, name, stype, health in schedd_info:
+                my_addr = classad_to_python(ad.get("MyAddress", ""))
+                if not my_addr:
+                    log.warning("schedd %s has no MyAddress, skipping "
+                                "history", name)
+                    failed.append(name)
+                    continue
+                watermark = watermarks.get(name, now - default_since)
+                f = pool.submit(_worker_query_history,
+                                name, my_addr, stype, watermark, projection)
+                futures[f] = ("history", name, watermark)
+                active = (health.get("TotalRunningJobs", 0)
+                          + health.get("TotalIdleJobs", 0)
+                          + health.get("TotalHeldJobs", 0))
+                if completed_since is not None and active:
+                    f = pool.submit(_worker_query_completed, name, my_addr,
+                                    stype, projection, completed_since)
+                    futures[f] = ("completed", name, None)
+
+            done = set()
             try:
-                jobs, _name, newest = f.result()
-                if isinstance(watermark, str) and len(jobs) >= HISTORY_MATCH_CAP:
-                    log.warning("history watermark %s not found on %s: read "
-                                "capped at %d records, some may be counted "
-                                "twice", watermark, name, HISTORY_MATCH_CAP)
-                all_jobs.extend(jobs)
-                del jobs
-                new_watermarks[name] = _next_watermark(watermark, newest, now)
-            except Exception:
-                log.warning("failed to query history for schedd %s, skipping",
-                            name, exc_info=True)
-                failed.append(name)
-                if name in watermarks:
-                    new_watermarks[name] = watermarks[name]
+                for f in as_completed(futures, timeout=timeout):
+                    done.add(f)
+                    collect(f, *futures[f])
+            except FuturesTimeoutError:
+                for f, (kind, name, watermark) in futures.items():
+                    if f in done:
+                        continue
+                    if f.done():
+                        collect(f, kind, name, watermark)
+                        continue
+                    stuck.append(f"{kind} {name}")
+                    if kind == "completed":
+                        failed_completed.append(name)
+                    else:
+                        failed.append(name)
+                        if name in watermarks:
+                            new_watermarks[name] = watermarks[name]
+        finally:
+            if stuck:
+                log.error("history phase: no answer within %ds from %s; "
+                          "killing workers", timeout, ", ".join(stuck))
+                # shutdown() would wait forever for a blocked call
+                for p in list(pool._processes.values()):
+                    p.kill()
+            pool.shutdown(wait=True, cancel_futures=True)
 
     gc.collect()
 

@@ -46,7 +46,8 @@ Adds ~100 s to the deploy.
 ## CI
 
 `.github/workflows/ci.yml` runs `ruff check tests` and `pytest` on
-Python 3.9 (matching RHEL9 prod) on every push and PR to `main`.
+every push and PR to `main`, in an AlmaLinux 9 container with its own
+Python 3.9, as on the production VM.
 
 ## Adding a test
 

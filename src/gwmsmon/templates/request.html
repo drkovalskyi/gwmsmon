@@ -115,7 +115,7 @@
       <div>
         <h4>What rules slots out, at its {{ sl|length }} sites</h4>
         <table class="data-table compact req-table">
-          <thead><tr><th>Requirement</th><th data-sort="num" title="Slots as they are now: dynamic slots busy with jobs of another size fail cores">Slots now</th><th data-sort="num" title="Pilots (partitionable and static slots) whatever runs on them: total cores, memory, disk">Pilots for good</th></tr></thead>
+          <thead><tr><th>Requirement</th><th data-sort="num" title="Slots as they are now: dynamic slots busy with jobs of another size fail cores">Slots now</th><th data-sort="num" title="Pilots, each by its largest slot, whatever runs on them: total cores, memory, disk">Pilots for good</th></tr></thead>
           <tbody>
           {% for k, label in [('cores', 'Cores'), ('memory', 'Memory'), ('disk', 'Disk'), ('walltime', 'Wall time before pilot ends'), ('retiring', 'Pilot retiring'), ('draining', 'Node draining')] %}
           <tr><td>{{ label }}</td><td>{{ c.ruled_out_at_sites.get(k, 0)|fmt }}</td><td>{{ c.pilots_ruled_out.get(k, 0)|fmt }}</td></tr>

@@ -26,6 +26,7 @@ from xml.etree import ElementTree
 import classad
 import htcondor
 
+from gwmsmon import load, trends
 from gwmsmon.convert import classad_to_python, convert_ad
 from gwmsmon.forking import frozen_heap
 
@@ -68,6 +69,9 @@ JOB_PROJECTION = [
     "ProcId",
     "QDate",
     "HoldReasonCode",
+    "HoldReason",           # held jobs only (M7)
+    "NumJobStarts",         # restarted jobs (M7)
+    "ResidentSetSize",      # the most memory used, KiB (M4)
     "DAG_NodesTotal",
     "DAG_NodesDone",
     "DAG_NodesQueued",
@@ -162,15 +166,20 @@ def get_schedds(pool, extra_collectors=None):
     ]
     all_ads = {}
     for coll_addr in [pool] + (extra_collectors or []):
+        t0 = time.perf_counter()
         try:
             collector = htcondor.Collector(coll_addr)
             ads = collector.query(htcondor.AdTypes.Schedd,
                                   projection=projection)
+            load.LOG.add("schedd_ads", coll_addr, time.perf_counter() - t0,
+                         len(ads))
             for ad in ads:
                 name = classad_to_python(ad.get("Name", "unknown"))
                 if name not in all_ads:
                     all_ads[name] = ad
         except Exception:
+            load.LOG.add("schedd_ads", coll_addr, time.perf_counter() - t0,
+                         failed=True)
             log.warning("failed to query collector %s for schedds",
                         coll_addr, exc_info=True)
     result = []
@@ -334,10 +343,13 @@ def query_schedds_parallel(schedd_info, projection=None, max_workers=8):
             name = futures[f]
             try:
                 jobs, t_q, t_c, _name = f.result()
+                load.LOG.add("jobs", name, t_q, len(jobs),
+                             load.estimate_bytes(jobs))
                 all_jobs.extend(jobs)
                 per_schedd.append((name, t_q, t_c, len(jobs)))
                 del jobs
             except Exception:
+                load.LOG.add("jobs", name, 0, failed=True)
                 log.warning("failed to query schedd %s, skipping", name,
                             exc_info=True)
                 failed.append(name)
@@ -492,10 +504,17 @@ def _worker_query_completed(name, my_address, stype, projection, since):
     return jobs, name
 
 
+def _timed(fn, *args):
+    """Run in subprocess: fn(*args), and how long it took (M13)."""
+    t0 = time.perf_counter()
+    res = fn(*args)
+    return res, time.perf_counter() - t0
+
+
 def query_history_parallel(schedd_info, watermarks, default_since=300,
                            projection=None, max_workers=8,
                            completed_since=None,
-                           timeout=HISTORY_PHASE_TIMEOUT):
+                           timeout=HISTORY_PHASE_TIMEOUT, skip=()):
     """Query all schedds history in parallel processes.
 
     schedd_info: list of (schedd_ad, schedd_name, schedd_type, health)
@@ -511,6 +530,9 @@ def query_history_parallel(schedd_info, watermarks, default_since=300,
     timeout: seconds for all queries together. Schedds that have not
         answered by then are skipped like failed ones and their worker
         processes killed.
+
+    skip: schedds not read this cycle (busy, see load.history_skips):
+        they keep their watermark, and the next read catches up.
 
     Returns (history_jobs, completed_jobs, new_watermarks).
     Failed schedd queries keep their old watermark.
@@ -534,15 +556,20 @@ def query_history_parallel(schedd_info, watermarks, default_since=300,
     def collect(f, kind, name, watermark):
         if kind == "completed":
             try:
-                jobs, _name = f.result()
+                (jobs, _name), secs = f.result()
+                load.LOG.add("completed", name, secs, len(jobs),
+                             load.estimate_bytes(jobs))
                 completed_jobs.extend(jobs)
             except Exception:
+                load.LOG.add("completed", name, 0, failed=True)
                 log.warning("failed to query completed jobs on schedd %s, "
                             "skipping", name, exc_info=True)
                 failed_completed.append(name)
             return
         try:
-            jobs, _name, newest = f.result()
+            (jobs, _name, newest), secs = f.result()
+            load.LOG.add("history", name, secs, len(jobs),
+                         load.estimate_bytes(jobs))
             if isinstance(watermark, str) and len(jobs) >= HISTORY_MATCH_CAP:
                 log.warning("history watermark %s not found on %s: read "
                             "capped at %d records, some may be counted "
@@ -550,6 +577,7 @@ def query_history_parallel(schedd_info, watermarks, default_since=300,
             all_jobs.extend(jobs)
             new_watermarks[name] = _next_watermark(watermark, newest, now)
         except Exception:
+            load.LOG.add("history", name, 0, failed=True)
             log.warning("failed to query history for schedd %s, skipping",
                         name, exc_info=True)
             failed.append(name)
@@ -563,6 +591,11 @@ def query_history_parallel(schedd_info, watermarks, default_since=300,
         try:
             futures = {}  # future -> (kind, schedd name, watermark)
             for ad, name, stype, health in schedd_info:
+                if name in skip:
+                    load.LOG.skip("history", name, "schedd busy")
+                    if name in watermarks:
+                        new_watermarks[name] = watermarks[name]
+                    continue
                 my_addr = classad_to_python(ad.get("MyAddress", ""))
                 if not my_addr:
                     log.warning("schedd %s has no MyAddress, skipping "
@@ -570,15 +603,16 @@ def query_history_parallel(schedd_info, watermarks, default_since=300,
                     failed.append(name)
                     continue
                 watermark = watermarks.get(name, now - default_since)
-                f = pool.submit(_worker_query_history,
+                f = pool.submit(_timed, _worker_query_history,
                                 name, my_addr, stype, watermark, projection)
                 futures[f] = ("history", name, watermark)
                 active = (health.get("TotalRunningJobs", 0)
                           + health.get("TotalIdleJobs", 0)
                           + health.get("TotalHeldJobs", 0))
                 if completed_since is not None and active:
-                    f = pool.submit(_worker_query_completed, name, my_addr,
-                                    stype, projection, completed_since)
+                    f = pool.submit(_timed, _worker_query_completed, name,
+                                    my_addr, stype, projection,
+                                    completed_since)
                     futures[f] = ("completed", name, None)
 
             done = set()
@@ -594,6 +628,7 @@ def query_history_parallel(schedd_info, watermarks, default_since=300,
                         collect(f, kind, name, watermark)
                         continue
                     stuck.append(f"{kind} {name}")
+                    load.LOG.add(kind, name, timeout, failed=True)
                     if kind == "completed":
                         failed_completed.append(name)
                     else:
@@ -631,7 +666,9 @@ def query_schedd_summary_ads(pool):
     collector = htcondor.Collector(pool)
     projection = ["Name", "ScheddName", "RunningJobs", "IdleJobs",
                    "HeldJobs", "CMSGWMS_Type"]
+    t0 = time.perf_counter()
     ads = collector.query(htcondor.AdTypes.Submitter, projection=projection)
+    load.LOG.add("submitter_ads", pool, time.perf_counter() - t0, len(ads))
     return [convert_ad(ad, projection) for ad in ads]
 
 
@@ -644,7 +681,9 @@ def query_slot_ads(pool):
     projection = ["Name", "Machine", "SlotType", "Cpus", "Memory",
                    "GLIDEIN_CMSSite", "GLIDEIN_ToRetire", "State",
                    "Activity", "TotalSlotCpus", "TotalSlotMemory"]
+    t0 = time.perf_counter()
     ads = collector.query(htcondor.AdTypes.Startd, projection=projection)
+    load.LOG.add("slot_ads", pool, time.perf_counter() - t0, len(ads))
     return [convert_ad(ad, projection) for ad in ads]
 
 
@@ -655,7 +694,9 @@ def query_negotiator_ads(pool):
     """
     collector = htcondor.Collector(pool)
     projection = ["Name", "LastNegotiationCycleDuration0"]
+    t0 = time.perf_counter()
     ads = collector.query(htcondor.AdTypes.Negotiator, projection=projection)
+    load.LOG.add("negotiator_ads", pool, time.perf_counter() - t0, len(ads))
     return [convert_ad(ad, projection) for ad in ads]
 
 
@@ -693,7 +734,7 @@ def site_to_tier(site):
     return "unknown"
 
 
-def query_unclaimed_by_tier(negotiator_collectors):
+def query_unclaimed_by_tier(negotiator_collectors, skip=(), by_site=None):
     """Per-tier count of unclaimed (idle) slots.
 
     Queries each negotiator collector for State=="Unclaimed" startds,
@@ -705,13 +746,23 @@ def query_unclaimed_by_tier(negotiator_collectors):
     (the ones it negotiates for); querying all listed collectors and
     deduplicating by slot Name avoids double-counting in setups where
     the same slot ad appears in multiple collectors.
+
+    skip: collectors that drop queries (load.dropping): not asked.
+
+    by_site: if given, filled with each site's free cores by slot shape
+        (cores, memory, hours left), I/O slots apart (trends, M1).
     """
     hosts = [h.strip() for h in negotiator_collectors.split(",")
              if h.strip()]
     seen_names = set()
     by_tier = {}
-    projection = ["Name", "Cpus", "GLIDEIN_CMSSite"]
+    projection = ["Name", "Cpus", "GLIDEIN_CMSSite", "Memory",
+                  "GLIDEIN_ToDie", "MyCurrentTime", "SlotTypeID"]
     for host in hosts:
+        if host in skip:
+            load.LOG.skip("unclaimed_slots", host, "collector drops queries")
+            continue
+        t0 = time.perf_counter()
         try:
             collector = htcondor.Collector(host)
             ads = collector.query(
@@ -719,9 +770,13 @@ def query_unclaimed_by_tier(negotiator_collectors):
                 constraint='State == "Unclaimed"',
                 projection=projection)
         except Exception:
+            load.LOG.add("unclaimed_slots", host, time.perf_counter() - t0,
+                         failed=True)
             log.warning("failed to query unclaimed slots from %s",
                         host, exc_info=True)
             continue
+        load.LOG.add("unclaimed_slots", host, time.perf_counter() - t0,
+                     len(ads), load.estimate_ad_bytes(ads, projection))
         n_added = 0
         for ad in ads:
             name = classad_to_python(ad.get("Name"))
@@ -738,6 +793,11 @@ def query_unclaimed_by_tier(negotiator_collectors):
             entry["cores"] += int(cpus)
             entry["slots"] += 1
             n_added += 1
+            if by_site is not None:
+                values = {k: classad_to_python(ad.get(k))
+                          for k in projection[1:]}
+                trends.add_free_slot(by_site, site,
+                                     trends.free_shape(values, time.time()))
         log.info("unclaimed slots from %s: +%d new", host, n_added)
     return by_tier
 
@@ -753,12 +813,18 @@ def query_accounting_ads(negotiator_collectors):
     hosts = [h.strip() for h in negotiator_collectors.split(",") if h.strip()]
     all_ads = []
     for host in hosts:
+        t0 = time.perf_counter()
         try:
             collector = htcondor.Collector(host)
             ads = collector.query(htcondor.AdTypes.Accounting)
-            all_ads.extend(convert_ad(ad) for ad in ads)
+            converted = [convert_ad(ad) for ad in ads]
+            load.LOG.add("accounting_ads", host, time.perf_counter() - t0,
+                         len(ads), load.estimate_bytes(converted))
+            all_ads.extend(converted)
             log.info("accounting ads from %s: %d", host, len(ads))
         except Exception:
+            load.LOG.add("accounting_ads", host, time.perf_counter() - t0,
+                         failed=True)
             log.warning("failed to query accounting ads from %s", host,
                         exc_info=True)
     return all_ads
@@ -870,12 +936,17 @@ def fetch_factory_xml(factory_urls_str, timeout=30):
 
     for factory_name, base_url in urls:
         base_url = base_url.rstrip("/")
+        t0 = time.perf_counter()
         try:
             descript_tree = _fetch_xml(
                 base_url + "/descript.xml", timeout)
             status_tree = _fetch_xml(
                 base_url + "/rrd_Status_Attributes.xml", timeout)
+            load.LOG.add("factory_xml", factory_name,
+                         time.perf_counter() - t0, 2)
         except (URLError, ElementTree.ParseError, OSError) as exc:
+            load.LOG.add("factory_xml", factory_name,
+                         time.perf_counter() - t0, failed=True)
             log.warning("factory %s fetch failed: %s", factory_name, exc)
             errors.append({"factory": factory_name, "error": str(exc)})
             continue
@@ -926,10 +997,13 @@ def query_all(cfg):
     pool = cfg.get("htcondor", "pool")
 
     t0 = time.time()
+    load.LOG.reset()
 
     # 4a: job-level queries
     neg_hosts = cfg.get("htcondor", "negotiator_collectors", fallback="")
     extra = [h.strip() for h in neg_hosts.split(",") if h.strip()]
+    # the collectors' own busy signals first: heavy queries back off (M13)
+    load.LOG.collectors = load.collector_state(htcondor, [pool] + extra)
     schedd_info = get_schedds(pool, extra_collectors=extra)
     log.info("found %d schedds", len(schedd_info))
     jobs = query_schedds_parallel(schedd_info)

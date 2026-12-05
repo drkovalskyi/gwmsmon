@@ -11,8 +11,9 @@ negotiator collectors in /etc/gwmsmon.conf: the global pool and the
 CERN pool; HEPCloud's collector does not answer from here). First by
 attributes: site, cores, memory, disk, wall time before the pilot
 ends, retirement and draining, which also says what rules slots out;
-and the same for the pilots (partitionable and static slots) by their
-total resources, which says what rules them out whatever runs on them.
+and the same for the pilots, each by its largest slot (partitionable
+or static; not the 1-core I/O slots beside it), by their total
+resources, which says what rules them out whatever runs on them.
 Then the slots that pass, by HTCondor's own matching (the job's
 Requirements and the pilot's START), which makes the count exact: the
 attributes alone overcounted by up to 8%, at pilots reserved to a
@@ -30,12 +31,13 @@ Writes prodview/why_idle.json, which the MCP's workflow tool reads.
 import argparse
 import json
 import logging
+import math
 import os
 import re
 import resource
 import time
 
-from gwmsmon import config
+from gwmsmon import config, load
 from gwmsmon.convert import classad_to_python
 from gwmsmon.state import SPECIAL_JOB_PRIO, _atomic_json, _parse_desired_sites
 
@@ -48,6 +50,12 @@ MAX_CONFIGS = 100            # job ads read per run, the most idle first
 CACHE_FILE = os.path.join(os.environ.get("STATE_DIRECTORY", "/var/lib/gwmsmon"),
                           "why_idle_cache.json")
 OUTPUT = "why_idle.json"
+# Each run's answer per request, kept while it waits (spec M2): one
+# JSON line per run in HISTORY_DIR/<request>.jsonl, in prodview
+HISTORY_DIR = "why_idle_history"
+HISTORY_KEEP = 14 * 86400    # a request not analysed this long: gone
+PEAK_MARGIN = 1.2            # what-if memory: the measured peak and 20%
+MB_PER_CORE = 2000           # what-if memory: CMS's standard per core
 FULL_REFRESH = 86400         # re-read every pilot's START once a day
 SINCE_MARGIN = 900
 SITE_BATCH = 8               # sites per slot query: bounds memory
@@ -207,26 +215,40 @@ def failed_checks(slot, p, now):
     return failed + _pilot_checks(slot, p, now)
 
 
+def _startd(slot):
+    """The pilot a slot belongs to: its name without the slot's own."""
+    name = slot["name"]
+    return name.split("@", 1)[1] if name and "@" in name else name or id(slot)
+
+
+def _size(slot):
+    return tuple(x if _num(x) else 0 for x in
+                 (slot["total_cpus"], slot["total_memory"]))
+
+
 def analyse(p, slots_by_site, now, running_sites=(), match=None):
     """Slots that fit job parameters p, and what rules the others out.
 
     match(slot) is HTCondor's own verdict for the slots that pass the
     attribute checks: True, False, or None when it cannot be checked
-    (counted as fitting, and as unchecked)."""
+    (counted as fitting, and as unchecked).
+
+    A pilot is judged by its largest slot: CMS pilots carry small static
+    slots beside their partitionable one (1 core, 3000 MB, for jobs that
+    ask for I/O slots), which are not pilots of their own."""
     at_sites = pilots = pilots_fit = 0
     ruled = dict.fromkeys(CHECKS, 0)
     pilot_ruled = dict.fromkeys(CHECKS, 0)
     fit_by_site = {}
     refused = unchecked = 0
     for site in p["sites"]:
+        largest = {}
         for s in slots_by_site.get(site, ()):
             at_sites += 1
             if s["type"] in PILOT_TYPES:
-                pilots += 1
-                pf = pilot_failed_checks(s, p, now)
-                for k in pf:
-                    pilot_ruled[k] += 1
-                pilots_fit += not pf
+                k = _startd(s)
+                if k not in largest or _size(s) > _size(largest[k]):
+                    largest[k] = s
             failed = failed_checks(s, p, now)
             for k in failed:
                 ruled[k] += 1
@@ -241,6 +263,12 @@ def analyse(p, slots_by_site, now, running_sites=(), match=None):
             f = fit_by_site.setdefault(site, [0, 0])
             f[0] += 1
             f[1] += s["state"] == "Unclaimed"
+        for s in largest.values():
+            pilots += 1
+            pf = pilot_failed_checks(s, p, now)
+            for k in pf:
+                pilot_ruled[k] += 1
+            pilots_fit += not pf
     no_slots = [s for s in p["sites"] if not slots_by_site.get(s)]
     out = {
         "slots_at_sites": at_sites,
@@ -260,6 +288,79 @@ def analyse(p, slots_by_site, now, running_sites=(), match=None):
     if unchecked:
         out["unchecked"] = unchecked
     return out
+
+
+def what_ifs(p, slots_by_site, now, peak_mb=None):
+    """The slots and pilots that would fit with less memory, fewer cores
+    or a shorter wall time (spec M11), by the attribute checks alone,
+    against the same checks for the job as it is: HTCondor's matching
+    needs a job ad with the change."""
+    def counts(q):
+        r = analyse(q, slots_by_site, now)
+        return {k: r[k] for k in ("slots_fit", "slots_fit_free",
+                                  "pilots_could_fit")}
+    now_counts = counts(p)
+    out = {"attribute_checks_now": now_counts, "variants": []}
+
+    def add(change, **params):
+        c = counts(dict(p, **params))
+        c.update({"change": change, "params": params})
+        for k in ("slots_fit", "slots_fit_free", "pilots_could_fit"):
+            c["more_" + k] = c[k] - now_counts[k]
+        out["variants"].append(c)
+    mem, cores = p["memory_mb"] or 0, p["cores"] or 1
+    if peak_mb and peak_mb * PEAK_MARGIN < mem:
+        m = int(math.ceil(peak_mb * PEAK_MARGIN / 100) * 100)
+        add(f"memory {m} MB: the most its jobs used, {peak_mb} MB, and "
+            f"{round(100 * (PEAK_MARGIN - 1))}%", memory_mb=m)
+    if mem > MB_PER_CORE * cores:
+        add(f"memory {MB_PER_CORE} MB per core", memory_mb=MB_PER_CORE * cores)
+    if cores >= 2:
+        c = cores // 2
+        add(f"{c} cores, the same memory per core", cores=c,
+            memory_mb=mem * c // cores)
+    if (p["walltime_min"] or 0) >= 120:
+        add("half the wall time", walltime_min=p["walltime_min"] // 2)
+    return out
+
+
+def _peaks(basedir):
+    """{(subtask, memory asked): the most a job used} from the collector's
+    health.json (spec M4): running jobs since first seen, finished jobs."""
+    try:
+        with open(os.path.join(basedir, "health.json")) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    out = {}
+    for r in data.get("requests", {}).values():
+        for store in ("memory_peak", "memory_finished"):
+            for subtask, by_asked in r.get(store, {}).items():
+                for asked, m in by_asked.items():
+                    k = (subtask, int(asked))
+                    out[k] = max(out.get(k, 0), m.get("used_mb_max", 0))
+    return out
+
+
+def append_history(basedir, now, requests, keep=HISTORY_KEEP):
+    """Each request's answer this run, one line per run (spec M2);
+    requests not analysed for `keep` seconds are forgotten."""
+    d = os.path.join(basedir, HISTORY_DIR)
+    os.makedirs(d, exist_ok=True)
+    for name, r in requests.items():
+        if not _NAME_RE.match(name):
+            continue
+        with open(os.path.join(d, name + ".jsonl"), "a") as f:
+            f.write(json.dumps({"t": now, "priority": r["priority"],
+                                "configurations": r["configurations"]})
+                    + "\n")
+    for fn in os.listdir(d):
+        path = os.path.join(d, fn)
+        try:
+            if os.path.getmtime(path) < now - keep:
+                os.remove(path)
+        except OSError:
+            pass
 
 
 def parent_name(name):
@@ -287,9 +388,13 @@ class Pool:
 
     def _query(self, constraint, projection):
         for host in self.collectors:
-            yield from self.htcondor.Collector(host).query(
+            t0 = time.time()
+            ads = self.htcondor.Collector(host).query(
                 self.htcondor.AdTypes.Startd, constraint=constraint,
                 projection=list(projection))
+            load.LOG.add("why_idle_slots", host, time.time() - t0, len(ads),
+                         load.estimate_ad_bytes(ads, projection))
+            yield from ads
 
     @staticmethod
     def _batches(sites):
@@ -522,7 +627,7 @@ def find_jobs(configs, collectors, deadline=JOBS_DEADLINE):
         order[i] = sorted(g["schedds"], key=lambda n: -g["schedds"][n])
         tasks[i] = (config_constraint(g), g["sites"])
     found, failed, errors, stuck = {}, set(), [], []
-    futures = {}
+    futures, started = {}, {}
     t_end = time.monotonic() + deadline
     pool = ProcessPoolExecutor(max_workers=JOB_WORKERS,
                                mp_context=mp.get_context("fork"))
@@ -541,6 +646,7 @@ def find_jobs(configs, collectors, deadline=JOBS_DEADLINE):
         for n, group in by_schedd.items():
             futures[pool.submit(_schedd_jobs, n, collectors,
                                 [(i,) + tasks[i] for i in group])] = (n, group)
+            started[n] = time.monotonic()
 
     try:
         submit(sorted(tasks))
@@ -559,11 +665,14 @@ def find_jobs(configs, collectors, deadline=JOBS_DEADLINE):
                     res = f.result()
                 except Exception as e:
                     res = {"error": str(e)}
+                took = time.monotonic() - started[n]
                 if res.get("error"):
+                    load.LOG.add("why_idle_jobs", n, took, failed=True)
                     errors.append(f"{n}: {res['error']}")
                     failed.add(n)
                     retry += group
                     continue
+                load.LOG.add("why_idle_jobs", n, took, len(res["found"]))
                 for i, text in res["found"].items():
                     found[i] = (n, text)
                 for i in res["missing"]:
@@ -571,6 +680,7 @@ def find_jobs(configs, collectors, deadline=JOBS_DEADLINE):
             if retry:
                 submit(retry)
         for n, group in futures.values():
+            load.LOG.add("why_idle_jobs", n, deadline, failed=True)
             stuck.append(n)
             errors.append(f"{n}: no answer within {deadline} s")
             for i in group:
@@ -598,6 +708,12 @@ def run(cfg, cache_file=CACHE_FILE):
         if h.strip()]
     t0 = time.time()
     now = int(t0)
+    load.LOG.reset()
+    # a collector that drops queries is not asked for more (M13): the
+    # last answer stays, marked
+    busy = load.collector_state(htcondor, [pool_addr] + collectors)
+    if load.dropping(busy):
+        return _skip_run(basedir, now, busy)
     configs = idle_configs(basedir)
     errors = []
 
@@ -653,7 +769,8 @@ def run(cfg, cache_file=CACHE_FILE):
     start_job_attrs = sorted({a for r in pool.cache.get("jobrefs", {}).values()
                               for a in r})
     requests = {}
-    done = {}
+    done, what_done = {}, {}
+    peaks = _peaks(basedir)
     for (g, job), p in zip(jobs, params):
         req = job.lookup("Requirements") if "Requirements" in job else None
         own = sorted(job.internalRefs(req)) if req is not None else []
@@ -674,6 +791,12 @@ def run(cfg, cache_file=CACHE_FILE):
             "job": g["job"],
         }
         item.update(done[key])
+        # what-ifs by the parameters and the request's own memory peak
+        peak = peaks.get((g["subtask"], int(p["memory_mb"] or 0)))
+        wkey = (key[0], peak)
+        if wkey not in what_done:
+            what_done[wkey] = what_ifs(p, by_site, now, peak)
+        item["what_if"] = what_done[wkey]
         r = requests.setdefault(g["request"], {"priority": g["priority"],
                                                "configurations": []})
         r["configurations"].append(item)
@@ -695,14 +818,38 @@ def run(cfg, cache_file=CACHE_FILE):
         "seconds": {"jobs": round(t_jobs - t0, 1),
                     "slots": round(t_slots - t_jobs, 1),
                     "match": round(time.time() - t_slots, 1)},
+        # what this run asked of the pool (M13)
+        "load": {"by_kind": load.by_kind(load.LOG.queries),
+                 "slowest": sorted(load.LOG.queries,
+                                   key=lambda q: -q["seconds"])[:10],
+                 "collectors": busy},
     }
     _atomic_json(os.path.join(basedir, OUTPUT), out)
+    try:
+        append_history(basedir, now, requests)
+    except OSError:
+        log.error("why_idle history not written", exc_info=True)
     log.info("why_idle: %d configurations of %d requests, %d slots (%d "
              "kept), %d skipped, %s, max RSS %d MB", out["configurations"],
              len(requests), len(slots),
              sum(1 for s in slots if s["ad"] is not None), len(out["skipped"]),
              out["seconds"],
              resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024)
+    return out
+
+
+def _skip_run(basedir, now, busy):
+    """Keep the last answer, saying this run was skipped and why."""
+    path = os.path.join(basedir, OUTPUT)
+    try:
+        with open(path) as f:
+            out = json.load(f)
+    except (OSError, ValueError):
+        out = {"updated": 0, "requests": {}, "skipped": {}, "errors": []}
+    why = "collectors dropping queries: " + ", ".join(load.dropping(busy))
+    out["run_skipped"] = {"at": now, "why": why, "collectors": busy}
+    _atomic_json(path, out)
+    log.warning("why_idle: run skipped, %s", why)
     return out
 
 

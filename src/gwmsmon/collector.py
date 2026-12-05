@@ -72,7 +72,7 @@ def _notify_watchdog(state=None):
     except OSError:
         pass  # systemd not reachable; skip silently
 
-from gwmsmon import config
+from gwmsmon import config, load, trends
 from gwmsmon.query import (
     query_all, query_history_parallel, query_accounting_ads,
     query_unclaimed_by_tier,
@@ -220,6 +220,13 @@ def main():
 
     ec_state_saved = started = time.time()
     cycle = 0
+    history_skips = {}   # busy schedd -> cycles in a row not read (M13)
+    pv_basedir = cfg.get("prodview", "basedir")
+    try:
+        trend = trends.Trends(pv_basedir)
+    except Exception:
+        log.error("trends unavailable", exc_info=True)
+        trend = None
     while not _shutdown:
         cycle += 1
         t0 = time.time()
@@ -241,8 +248,12 @@ def main():
             accounting_ads = query_accounting_ads(neg_hosts) if neg_hosts else []
             phase_t["acct_ads"] = time.perf_counter() - tp
             tp = time.perf_counter()
+            free_by_site = {}
             unclaimed_by_tier = (
-                query_unclaimed_by_tier(neg_hosts) if neg_hosts else {})
+                query_unclaimed_by_tier(
+                    neg_hosts, skip=load.dropping(load.LOG.collectors),
+                    by_site=free_by_site)
+                if neg_hosts else {})
             phase_t["unclaimed"] = time.perf_counter() - tp
             rss_phase["after_acct_ads"] = _rss_mb()
             tp = time.perf_counter()
@@ -262,10 +273,12 @@ def main():
             # Exit codes: schedd.history() plus completed jobs still in
             # the queue (see _worker_query_completed)
             tp = time.perf_counter()
+            busy = load.busy_schedds(schedd_info)
             history_jobs, completed_jobs, new_watermarks = (
                 query_history_parallel(
                     schedd_info, state.history_watermarks,
-                    completed_since=time.time() - EXIT_CODE_WINDOW))
+                    completed_since=time.time() - EXIT_CODE_WINDOW,
+                    skip=load.history_skips(busy, history_skips)))
             phase_t["history_query"] = time.perf_counter() - tp
             state.history_watermarks = new_watermarks
             hist_count = len(history_jobs)
@@ -277,6 +290,13 @@ def main():
             for _ in range(3):
                 gc.collect()
             rss_phase["after_history"] = _rss_mb()
+            # every query of the cycle is made by now (M13)
+            try:
+                load.write(cfg.get("poolview", "basedir"), load.LOG,
+                           time.time(), time.time() - t0,
+                           load.LOG.collectors, busy)
+            except Exception:
+                log.error("query load not written", exc_info=True)
             log.info("history query: %d jobs, %d completed in queues, "
                      "in %.1fs", hist_count, completed_count,
                      phase_t["history_query"])
@@ -288,6 +308,17 @@ def main():
             tp = time.perf_counter()
             state._append_timeseries()
             phase_t["append_ts"] = time.perf_counter() - tp
+            # history, drops, requests that left, stuck work, free
+            # cores (spec section 6): never at the cost of the cycle
+            tp = time.perf_counter()
+            try:
+                trends.write_snapshot_files(pv_basedir, state.snapshot,
+                                            free_by_site, state.updated)
+                if trend is not None:
+                    trend.update(state.snapshot, free_by_site, state.updated)
+            except Exception:
+                log.error("trends failed", exc_info=True)
+            phase_t["trends"] = time.perf_counter() - tp
             tp = time.perf_counter()
             state.flush_snapshot(cfg)
             phase_t["flush_snapshot"] = time.perf_counter() - tp

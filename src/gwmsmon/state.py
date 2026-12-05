@@ -378,6 +378,73 @@ _FIRST_ONLY_INT_KEYS = frozenset({"WallTime", "Memory", "Cpus"})
 # Keys whose int value should be merged with min() — used for
 # job-priority tracking ("_min" = lowest priority seen across workers).
 _MIN_INT_KEYS = frozenset({"_min"})
+# ... and with max(): the most memory a job used (_job_health)
+_MAX_INT_KEYS = frozenset({"used_mb_max"})
+
+# Memory used against memory asked (spec-gwmsmon-mcp.md, M4): jobs by
+# used/asked in steps of 10%, the last bucket above 300% (merge jobs ask
+# 1000 MB and use up to 3 GB, 2026-12-05)
+MEMORY_BUCKETS = 31
+HEALTH_KEEP = 30 * 86400     # memory of a request not seen this long: gone
+HOLD_EXAMPLE_CHARS = 160
+
+
+def _memory_bucket(used_mb, asked_mb):
+    return min(int(used_mb * 10 / asked_mb), MEMORY_BUCKETS - 1)
+
+
+def _job_health(view, job, status, cpus, request):
+    """A production job's holds, restarts and memory (spec M7, M4), into
+    view["_health"][request]: held jobs by hold code (with one reason's
+    text), site and subtask; idle and running jobs started before; and
+    running jobs' memory used (ResidentSetSize, the most seen) against
+    asked, by subtask and memory asked."""
+    subtask = job.get("WMAgent_SubTaskName") or request
+    if status == 5:
+        h = _ensure(view, "_health", request, "held")
+        h["jobs"] = h.get("jobs", 0) + 1
+        h["cores"] = h.get("cores", 0) + cpus
+        code = job.get("HoldReasonCode")
+        code = str(int(code)) if isinstance(code, (int, float)) else "0"
+        c = _ensure(h, "by_code", code)
+        c["jobs"] = c.get("jobs", 0) + 1
+        if "example" not in c:
+            c["example"] = str(job.get("HoldReason") or "")[
+                :HOLD_EXAMPLE_CHARS]
+        by_site = _ensure(h, "by_site")
+        site = job.get("MATCH_GLIDEIN_CMSSite") or "none"
+        by_site[site] = by_site.get(site, 0) + 1
+        by_st = _ensure(h, "by_subtask")
+        by_st[subtask] = by_st.get(subtask, 0) + 1
+        return
+    if status not in (1, 2):
+        return
+    # starts before the one running now: evicted, failed or preempted
+    starts = job.get("NumJobStarts") or 0
+    before = starts - 1 if status == 2 else starts
+    if isinstance(before, (int, float)) and before >= 1:
+        r = _ensure(view, "_health", request, "restarted")
+        key = "4+" if before >= 4 else "2-3" if before >= 2 else "1"
+        r[key] = r.get(key, 0) + 1
+        k = "running" if status == 2 else "idle"
+        r[k] = r.get(k, 0) + 1
+    if status != 2:
+        return
+    asked = job.get("RequestMemory")
+    if not isinstance(asked, (int, float)) or asked <= 0:
+        asked = job.get("OriginalMemory")
+    if not isinstance(asked, (int, float)) or asked <= 0:
+        return
+    m = _ensure(view, "_health", request, "memory", subtask, str(int(asked)))
+    m["running"] = m.get("running", 0) + 1
+    rss = job.get("ResidentSetSize")
+    if isinstance(rss, (int, float)) and rss > 0:
+        used = int(rss // 1024)
+        m["measured"] = m.get("measured", 0) + 1
+        m["used_mb_sum"] = m.get("used_mb_sum", 0) + used
+        m["used_mb_max"] = max(m.get("used_mb_max", 0), used)
+        hist = m.setdefault("hist", [0] * MEMORY_BUCKETS)
+        hist[_memory_bucket(used, asked)] += 1
 
 
 def _merge_partial(dst, src):
@@ -399,6 +466,8 @@ def _merge_partial(dst, src):
         elif isinstance(v, int) and isinstance(d, int):
             if k in _MIN_INT_KEYS:
                 dst[k] = min(d, v)
+            elif k in _MAX_INT_KEYS:
+                dst[k] = max(d, v)
             elif k in _FIRST_ONLY_INT_KEYS:
                 pass  # keep first
             else:
@@ -552,6 +621,10 @@ def _worker_process_chunk(chunk):
         state._aggregate_globalview(snap["globalview"], job, status, cpus)
         n_gv += 1
 
+        request = job.get("WMAgent_RequestName")
+        if request:
+            _job_health(snap["prodview"], job, status, cpus, request)
+
         if status not in (1, 2):
             continue
 
@@ -601,6 +674,13 @@ class State:
         self.efficiency_by_site = {} # {view: {wf: {site: {ts: {cpu, wall_cpus, slot_ok, slot_all}}}}}
         self.efficiency_lifetime = {} # {wf: {cpu, wall_cpus, slot_ok, slot_all}}
         self.history_watermarks = {} # {schedd_name: timestamp}
+        # Memory over a request's life (spec M4), kept in health.json:
+        # {request: {subtask: {asked_mb: {...}}}}. memory_peak: the
+        # most a running job used ("used_mb_max", "seen"); memory_finished:
+        # finished jobs, from history ("jobs", "failed", "used_mb_max",
+        # "used_over_asked", "hist", "seen")
+        self.memory_peak = {}
+        self.memory_finished = {}
         # Completions counted while still in the queue (JobStatus 4):
         # {schedd: {"cluster.proc": CompletionDate}}. Their history
         # records are skipped. Saved with the watermarks.
@@ -1452,6 +1532,8 @@ class State:
                                       request, site, "cmst1")
                 self._add_efficiency("prodview", request, site,
                                      minute, code_str, job)
+                self._add_finished_memory(request, subtask, job,
+                                          code_str != "0")
                 # Track failed job records for log links
                 if code_str != "0" and job.get("WMAgent_JobID"):
                     rec_list = (_ensure(self.failed_job_records,
@@ -1567,6 +1649,25 @@ class State:
             log.warning("skipped %d bad exit code records", errors)
         log.info("processed %d exit code records (%d new from queue, "
                  "%d from history)", count, n_queue, len(fresh) - n_queue)
+
+    def _add_finished_memory(self, request, subtask, job, failed):
+        """A finished job's memory used against asked (spec M4)."""
+        asked = job.get("RequestMemory")
+        rss = job.get("ResidentSetSize")
+        if not (isinstance(asked, (int, float)) and asked > 0
+                and isinstance(rss, (int, float)) and rss > 0):
+            return
+        used = int(rss // 1024)
+        m = _ensure(self.memory_finished, request, subtask, str(int(asked)))
+        m["jobs"] = m.get("jobs", 0) + 1
+        m["failed"] = m.get("failed", 0) + failed
+        m["used_mb_max"] = max(m.get("used_mb_max", 0), used)
+        m["used_over_asked"] = m.get("used_over_asked", 0) + (used > asked)
+        hist = m.get("hist")
+        if not hist or len(hist) != MEMORY_BUCKETS:   # older buckets
+            hist = m["hist"] = [0] * MEMORY_BUCKETS
+        hist[_memory_bucket(used, asked)] += 1
+        m["seen"] = int(time.time())
 
     def _expire_queue_completed(self):
         """Forget queue-counted jobs too old to still be in a queue."""
@@ -2776,6 +2877,11 @@ class State:
             "exit_codes": self.exit_codes,
             "exit_code_detail": self.exit_code_detail,
             "exit_codes_by_site": self.exit_codes_by_site,
+            # per subtask (the request page, the MCP's finish): lost at
+            # every restart until 2026-12-05
+            "exit_codes_by_subtask": self.exit_codes_by_subtask,
+            # with the watermarks, so a restart counts no job twice
+            "memory_finished": self.memory_finished,
             "failed_job_records": self.failed_job_records,
             "efficiency": self.efficiency,
             "efficiency_by_site": self.efficiency_by_site,
@@ -2799,6 +2905,10 @@ class State:
                 self.exit_codes = data.get("exit_codes", {})
                 self.exit_code_detail = data.get("exit_code_detail", {})
                 self.exit_codes_by_site = data.get("exit_codes_by_site", {})
+                self.exit_codes_by_subtask = data.get(
+                    "exit_codes_by_subtask", {})
+                if "memory_finished" in data:
+                    self.memory_finished = data["memory_finished"]
                 self.failed_job_records = data.get("failed_job_records", {})
                 self.efficiency = data.get("efficiency", {})
                 self.efficiency_by_site = data.get("efficiency_by_site", {})
@@ -3226,6 +3336,7 @@ class State:
                     }
                 _atomic_json(os.path.join(basedir, "site_priorities.json"),
                              {"updated": self.updated, "sites": sp_out})
+                self._flush_health(basedir, view_data)
             _atomic_json(os.path.join(basedir, "summary.json"), summary_out)
 
             # Fairshare JSON for globalview
@@ -3627,6 +3738,67 @@ class State:
         for v in self._dirty_ts:
             self._dirty_ts[v].clear()
 
+    def _flush_health(self, basedir, view_data):
+        """prodview/health.json: each request's held jobs, restarted jobs
+        and memory now, with the memory peaks over its life and its
+        finished jobs' memory (spec M7, M4)."""
+        now = int(self.updated)
+        health = view_data.get("_health", {})
+        workflows = view_data.get("workflows", {})
+        for request, h in health.items():
+            for subtask, by_asked in h.get("memory", {}).items():
+                for asked, m in by_asked.items():
+                    if m.get("used_mb_max"):
+                        p = _ensure(self.memory_peak, request, subtask, asked)
+                        p["used_mb_max"] = max(p.get("used_mb_max", 0),
+                                               m["used_mb_max"])
+                        p["seen"] = now
+        for store in (self.memory_peak, self.memory_finished):
+            for request in list(store):
+                for subtask in list(store[request]):
+                    by_asked = store[request][subtask]
+                    for asked in list(by_asked):
+                        if by_asked[asked].get("seen", 0) < now - HEALTH_KEEP:
+                            del by_asked[asked]
+                    if not by_asked:
+                        del store[request][subtask]
+                if not store[request]:
+                    del store[request]
+        out = {}
+        for request in (set(health) | set(self.memory_peak)
+                        | set(self.memory_finished)):
+            r = dict(health.get(request, {}))
+            meta = workflows.get(request, {}).get("_metadata", {})
+            if meta.get("CMS_CampaignName"):
+                # its first step's (trends.campaign_of), and all steps'
+                r["campaign"] = str(meta["CMS_CampaignName"]).split(",")[0]
+                r["campaigns"] = meta["CMS_CampaignName"]
+            if meta.get("CMSSW_Versions"):
+                r["cmssw"] = meta["CMSSW_Versions"]
+            if request in self.memory_peak:
+                r["memory_peak"] = self.memory_peak[request]
+            if request in self.memory_finished:
+                r["memory_finished"] = self.memory_finished[request]
+            out[request] = r
+        _atomic_json(os.path.join(basedir, "health.json"),
+                     {"updated": now, "memory_buckets_pct": 10,
+                      "requests": out})
+
+    def _restore_health(self, basedir):
+        try:
+            with open(os.path.join(basedir, "health.json")) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return
+        # memory_finished comes with the exit-code state (its watermarks);
+        # from here only when that state has none (saved before it had)
+        finished = not self.memory_finished
+        for request, r in data.get("requests", {}).items():
+            if r.get("memory_peak"):
+                self.memory_peak[request] = r["memory_peak"]
+            if finished and r.get("memory_finished"):
+                self.memory_finished[request] = r["memory_finished"]
+
     def restore(self, cfg):
         """Load time-series from JSON files on startup."""
         for view in ("prodview", "analysisview", "globalview",
@@ -3687,6 +3859,7 @@ class State:
         self._restored_last_cycle = self._ts_prev_now
 
         self.restore_exit_code_state(cfg)
+        self._restore_health(cfg.get("prodview", "basedir"))
 
     def prune_dirs(self, cfg):
         """Remove workflow/request directories inactive for 30+ days,

@@ -92,6 +92,30 @@ def test_analyse():
     assert out["sites_without_slots"] == ["T2_DOWN"]
 
 
+def test_a_pilot_is_counted_once_by_its_largest_slot():
+    # a CMS pilot: its partitionable slot, a busy dynamic slot carved out
+    # of it, and the 1-core static I/O slots beside it (live, 2026-12-05:
+    # counted as pilots, they halved the share of pilots that could fit)
+    io = dict(type_="Static", cpus=1, memory=3000, total_cpus=1,
+              total_memory=3000)
+    by_site = {"T2_A": [
+        _slot(name="slot1@glidein_1@host1"),
+        _slot(name="slot1_1@glidein_1@host1", type_="Dynamic", cpus=4,
+              state="Claimed"),
+        _slot(name="slot2@glidein_1@host1", **io),
+        _slot(name="slot3@glidein_1@host1", **io),
+        # a pilot of 1-core static slots only: it cannot take 4 cores
+        _slot(name="slot1@host2", **io),
+        _slot(name="slot2@host2", **io),
+    ]}
+    out = analyse(P, by_site, NOW)
+    assert out["slots_at_sites"] == 6
+    assert out["pilots_at_sites"] == 2
+    assert out["pilots_could_fit"] == 1
+    assert out["pilots_ruled_out"]["cores"] == 1
+    assert out["pilots_ruled_out"]["memory"] == 1
+
+
 def test_parent_name():
     assert parent_name("slot1_12@glidein_7_123@wn.example") == \
         "slot1@glidein_7_123@wn.example"
@@ -213,3 +237,47 @@ def test_repair_reads_the_pilots_the_cache_misses(tmp_path):
         {"name": 'slot1@bad"name', "type": "Static"}])    # not in a query
     assert n == 1
     assert read == ['stringListMember(Name, "slot1@new@h")']
+
+
+def test_what_ifs_by_attribute_checks():
+    from gwmsmon.why_idle import what_ifs
+    p = {"cores": 8, "memory_mb": 20000, "disk_kb": 1, "walltime_min": 750,
+         "sites": ["T2_A"]}
+    by_site = {"T2_A": [
+        _slot(name="p1@a", cpus=8, memory=16000, total_cpus=8,
+              total_memory=16000),
+        _slot(name="p2@b", cpus=4, memory=8000, total_cpus=4,
+              total_memory=8000),
+        _slot(name="p3@c", cpus=8, memory=32000, total_cpus=8,
+              total_memory=32000, left=8 * 3600),
+    ]}
+    out = what_ifs(p, by_site, NOW, peak_mb=10000)
+    assert out["attribute_checks_now"]["slots_fit"] == 0
+    v = {x["change"].split(":")[0]: x for x in out["variants"]}
+    # the measured peak and 20%: 12,000 MB fits p1 (p3 ends too soon)
+    assert v["memory 12000 MB"]["params"] == {"memory_mb": 12000}
+    assert v["memory 12000 MB"]["more_slots_fit"] == 1
+    assert v["memory 2000 MB per core"]["params"] == {"memory_mb": 16000}
+    half = v["4 cores, the same memory per core"]
+    assert half["params"] == {"cores": 4, "memory_mb": 10000}
+    assert half["slots_fit"] == 1        # p1; p2 lacks memory
+    # half the wall time: p3 (8 h left) still fails memory? no, 32 GB fits
+    assert v["half the wall time"]["slots_fit"] == 1
+    # no peak known, no memory-to-peak variant
+    assert not any(x["change"].startswith("memory 1")
+                   for x in what_ifs(p, by_site, NOW)["variants"])
+
+
+def test_history_appends_and_forgets(tmp_path):
+    import time
+
+    from gwmsmon.why_idle import HISTORY_DIR, append_history
+    now = int(time.time())     # files are forgotten by their mtime
+    reqs = {"Req_A": {"priority": 110000, "configurations": [{"cores": 4}]}}
+    append_history(str(tmp_path), now, reqs)
+    append_history(str(tmp_path), now + 1800, reqs)
+    path = tmp_path / HISTORY_DIR / "Req_A.jsonl"
+    lines = [json.loads(x) for x in path.read_text().splitlines()]
+    assert [x["t"] for x in lines] == [now, now + 1800]
+    append_history(str(tmp_path), now + 30 * 86400, {})
+    assert not path.exists()

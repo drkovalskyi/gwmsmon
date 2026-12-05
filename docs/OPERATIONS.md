@@ -128,12 +128,26 @@ firewall opens 80 and 443 to vocms860, not 8443. The pages and their SSO stay on
 does not serve `/mcp`. It reads prodview's files, keeps nothing and writes nothing. Its tools
 are for the Ops Console and for people in P&R and Computing Operations (`spec-gwmsmon-mcp.md`).
 
+The tools follow gwmsmon's own entities, over all five views (production, analysis, global,
+pool, factory), like the website: a summary by default, more with `include=`. gwmsmon is not
+made for one client: the Ops Console is its first agentic user (owner, 2026-12-05). The tools
+of the first version (`waiting`, `workflow`, `pool`, and the per-item ones of that day) were
+replaced on 2026-12-05; what they gave is in these.
+
 | Tool | Answers |
 |------|---------|
-| `waiting(min_priority=110000, max_running_share=0.05, min_hours=0, limit=30)` | High-priority requests with idle jobs and little running: since when, their sites, the reason, idle cores by reason |
-| `workflow(name, hours=24)` | One request: subtasks, sites, job configurations, history, `why_idle` (below) and the reason |
-| `site(site)` | One site: running cores by priority and category, the requests that run or wait there |
-| `pool(hours=24)` | Production as a whole: now, by priority, averages, history |
+| `overview(view="production")` | A view as a whole: now, averages, how jobs finished, the largest requests or users, the busiest sites; production adds priorities, high-priority waiting by reason, free cores, weekly pressure, what needs attention; pool: schedds; factory: pilots |
+| `request(name, view="production", include="")` | A production request or analysis task (user/task): jobs by subtask and site, configurations, completions and failure codes, efficiency, reason, finish. `include=why_idle,health,configurations,sites,failures,history` or `all` |
+| `site(name, view="production", include="")` | A site: what runs and waits, by priority and category, completions and efficiency, free cores and why, pilots, drop, stuck work. `include=requests,failures,pilots,free_cores,history`; `view="factory"`: its entries |
+| `schedd(name)` | A schedd: jobs by universe, limit and how close, duty cycle, transfer queues, held by hold code, service jobs, top tasks, gwmsmon's queries to it |
+| `user(name, view="analysis")` | A user: CRAB tasks (analysis), all jobs by task and group (global), over all schedds (pool) |
+| `list(what, view, state, sort, min_priority, campaign, site, code, hours, days, limit, min_hours, max_running_share)` | Find and rank: `requests` (`state="waiting"`: high-priority waiting with the reason; `state="left"`: left the pool), `sites`, `schedds`, `users`, `campaigns`, `exit_codes`, `failed_jobs` (at a site), `groups`, `tiers` |
+| `history(entity, view="production", hours=24, step="")` | Any series: `pool`, `request:`, `site:`, `schedd:`, `priority:`, `campaign:`, `fairshare:`; 30 days from the in-memory series, longer (or per hour/day/week) from the long history |
+| `gwmsmon()` | The service: a guide to the tools, freshness of each part, collector state, retention, its load on the pool and back-off |
+
+Default answers are a few thousand to about 18,000 characters; `include=all` can reach 70,000
+(a large request or site). `request` keeps the reason and `why_idle` first and the history last,
+and gives a site's idle counts only where they differ from the request's.
 
 Main (processing) jobs and special jobs (Merge, Cleanup, LogCollect, `JobPrio` of 10,000,000
 and more) are kept apart throughout. The transport is MCP's Streamable HTTP, stateless, JSON
@@ -146,6 +160,10 @@ wait 10 s, then are told to retry), bodies of 64 kB, finite numbers only.
 What the collector writes for it (since 2026-12-04):
 - `prodview/site_priorities.json`: running cores at each site, special jobs and main jobs by
   request priority
+- since 2026-12-05 (spec section 6): `prodview/health.json` (held jobs by hold code, restarted
+  jobs, memory used against asked, peaks kept across restarts), `drops.json`, `left_pool.json`,
+  `stuck.json`, `free_cores.json`, `prodview/history/` and `poolview/query_load.json` (below,
+  "Pool Load and Trends")
 - series `site_priority_<site>_Special`, and `SpecialCpusInUse` / `SpecialCpusPending` in each
   request's series. Before 2026-12-04 the request series count special jobs with main jobs.
 
@@ -175,10 +193,11 @@ matches it against the slots: first by attributes (site, cores, memory, disk, wa
 the pilot's `GLIDEIN_ToDie`, retirement, draining), which also says what rules slots out; then
 the slots that pass by HTCondor's own matching (the job's `Requirements` and the pilot's
 `START`, with the bindings' ClassAd library), which makes the counts exact. The same checks
-on the pilots (partitionable and static slots) by their total cores, memory and disk say what
-rules a pilot out whatever runs on it; slots busy with jobs of another size are no
-restriction. Writes
-`prodview/why_idle.json`; the MCP's `workflow` tool adds it as `why_idle`, with the production
+on the pilots, each by its largest slot (partitionable or static; CMS pilots also carry
+1-core static I/O slots, `SlotTypeID == 3`, only for jobs with `RequestIOslots`, which are not
+counted as pilots), by their total cores, memory and disk say what rules a pilot out whatever
+runs on it; slots busy with jobs of another size are no restriction. Writes
+`prodview/why_idle.json`; the MCP's `request` tool adds it as `why_idle`, with the production
 cores running at the sites that fit by priority against the request's.
 
 What the matching is (checked 2026-12-05, spec G4): WMAgent jobs' `Requirements` test only
@@ -207,7 +226,7 @@ Load on the pool, kept low:
 - A run takes 1.5 to 2 minutes, mostly the collector's own pace. Memory about 2.5 GB (logged
   as max RSS; `MemoryMax=4G`), `TimeoutStartSec=20min`.
 
-The reason (`reason` in the MCP's `waiting` and `workflow`, and on the pages), for requests
+The reason (`reason` in the MCP's `request` and `list(what="requests", state="waiting")`, and on the pages), for requests
 with idle main jobs only, is gwmsmon's reading of these facts by fixed rules (`REASON_RULES`
 and `_reason` in `mcp.py`), with the rule that decided it and the facts beside it: just
 submitted (idle under an hour; not claimed when the idle time is unknown), no slots at its
@@ -219,10 +238,59 @@ fitting slots full; detailed by what runs at the sites with fitting slots (all o
 not only those slots), a restriction, pilots queued at its sites (factoryview) and sites not
 visible.
 
+Also each run (spec M2, M11):
+- `what_if` per configuration: the slots and pilots that would fit with less memory (its jobs'
+  measured peak and 20%, from `health.json`, and 2,000 MB per core), half the cores (same memory
+  per core) or half the wall time, by the attribute checks alone, against the same checks for
+  the job as it is.
+- `prodview/why_idle_history/<request>.jsonl`: each run's configurations for the request, one
+  line per run, kept while it is analysed and 14 days after; `request(include="why_idle")` gives up to 48 points.
+- `load` in `why_idle.json`: its own queries (M13). A run is skipped, the last answer kept and
+  marked `run_skipped`, when a collector reports dropped queries.
+
 ```bash
 sudo systemctl start gwmsmon-why-idle     # run now
 jq '{updated, slots_read, configurations, errors, seconds}' /var/www/prodview/why_idle.json
 ```
+
+## Pool Load and Trends
+
+What gwmsmon costs the pool (`src/gwmsmon/load.py`, spec M13): every query of a cycle (kind,
+collector or schedd, seconds, ads, bytes estimated from a 1% sample of the records as JSON),
+written after the history phase to `poolview/query_load.json` with each cycle of the last day,
+each collector's own busy signals (its Collector ad: `PendingQueries`, `RecentDroppedQueries`,
+`ActiveQueryWorkers`, duty cycle; one small query per collector and cycle) and the schedds at a
+95% duty cycle or more. Back-off: a busy schedd's history is not read (at most 6 cycles in a
+row; its watermark keeps its place), a collector that dropped queries is not asked for its
+unclaimed slots, and the why-idle run is skipped. The MCP's `gwmsmon` tool shows it.
+
+```bash
+jq '.last_cycle | {seconds, by_kind, skipped, busy_schedds}' /var/www/poolview/query_load.json
+```
+
+What the collector works out from its snapshot each cycle (`src/gwmsmon/trends.py`), with no
+query of its own beyond four attributes on the unclaimed-slot query (`Memory`,
+`GLIDEIN_ToDie`, `MyCurrentTime`, `SlotTypeID`):
+- `prodview/history/5min/<entity>.tsv` (30 days) and `hourly/<entity>.tsv` (5 years): the pool,
+  each site, schedd, campaign and priority block, production running and idle cores (sites:
+  all categories and free cores too). `history/normals.json`: each site's and schedd's hourly
+  value at the same hour of the week, the last 4 weeks. The in-memory series behind the pages
+  keep their 3.5 and 30 days.
+- `drops.json` (M5): running production cores under 50% of normal and 1000 cores below it (500
+  for a request); normal = median at the same hour of the week once two weeks are known, else
+  of the last 24 hours (6 for a request).
+- `history/request_life.json` and `history/finished_requests.jsonl` (M12): each request's first
+  and last cycle in the pool, core-hours, largest running cores, campaign and type, written
+  when its jobs all leave the pool; `left_pool.json` (M6) lists those of the last day not back.
+- `stuck.json` (M3): idle production jobs whose sites all run nothing, by site list.
+- `free_cores.json` (M1): unclaimed cores by site (I/O slots apart) and why they stay free
+  against the idle production jobs that may run there.
+- `health.json` (M7, M4): from the job query, which also reads `HoldReason`, `NumJobStarts` and
+  `ResidentSetSize` (sent only for jobs that have them). Finished jobs' memory and the
+  per-subtask completions are saved with the exit-code state, so a restart counts no job twice
+  and loses none.
+
+A failure here is logged (`trends failed`) and never stops the cycle.
 
 ## EOS Log Access
 
@@ -263,6 +331,8 @@ sudo chgrp gwmsmon /etc/gwmsmon-eos.keytab
 ## Collector Details
 
 - A cycle starts every 300 s at least (about 100-250 s of work, then it sleeps)
+- Records every query it makes and the daemons' busy signals; backs off busy schedds and
+  collectors ("Pool Load and Trends")
 - Queries all HTCondor schedds in the global pool for live jobs
 - Queries schedd history for recently completed jobs (exit codes, efficiency), with a 300 s
   deadline for the whole phase

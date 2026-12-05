@@ -199,3 +199,20 @@ def test_prune_dirs_removes_stale_exit_code_files(tmp_path):
     assert not owner_rollup.exists()
     assert live.exists()
     assert code_detail.exists()
+
+
+def test_subtask_completions_and_memory_saved_with_state(tmp_path):
+    """Per-subtask completions (the request page, the MCP's finish) and
+    finished jobs' memory were lost at every restart (2026-12-05)."""
+    cfg = _make_cfg(tmp_path)
+    s = State()
+    job = _job(0, WMAgent_RequestName="Req", WMAgent_SubTaskName="/Req/Proc",
+               RequestMemory=2000, ResidentSetSize=1500 * 1024)
+    s.update_exit_codes([job], [])
+    assert s.exit_codes_by_subtask["Req"]["/Req/Proc"]
+    assert s.memory_finished["Req"]["/Req/Proc"]["2000"]["jobs"] == 1
+    s.flush_exit_code_state(cfg)
+    r = State()
+    r.restore_exit_code_state(cfg)
+    assert r.exit_codes_by_subtask == s.exit_codes_by_subtask
+    assert r.memory_finished == s.memory_finished

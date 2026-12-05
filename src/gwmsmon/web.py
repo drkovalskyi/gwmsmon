@@ -186,7 +186,8 @@ def create_app(config_path="/etc/gwmsmon.conf"):
     # overview, request and site pages: what the MCP answers, shown.
     prod_tools = tools.Files(
         cfg.get("prodview", "basedir"),
-        {v: cfg.get(v, "basedir") for v in ("poolview", "factoryview")})
+        {v: cfg.get(v, "basedir") for v in tools.VIEW_DIRS.values()
+         if v != "prodview"})
 
     def _tool(fn, *args, **kwargs):
         try:

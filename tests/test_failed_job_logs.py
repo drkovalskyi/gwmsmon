@@ -88,3 +88,23 @@ def test_restore_keeps_7d_of_failed_jobs(tmp_path):
     r.restore_exit_code_state(cfg)
     kept = r.failed_job_records["prodview"]["T2_CH_CERN"]["WF-A"]
     assert [x["jobid"] for x in kept] == [1]
+
+
+def test_eos_failure_leaves_records_alone(tmp_path, monkeypatch):
+    # an expired ticket or a dead mount: not a missing log, and for
+    # records over a day old a missing log would be final
+    (tmp_path / "eos").mkdir()
+    monkeypatch.setattr(state_mod, "EOS_LOG_BASE", str(tmp_path / "eos"))
+
+    def denied(path):
+        raise PermissionError(13, "Permission denied", path)
+    monkeypatch.setattr(state_mod.os.path, "getsize", denied)
+    s = State()
+    s.failed_job_records = {"prodview": {"T2_CH_CERN": {
+        "WF-A": [_rec(1, 600)]}}}
+    assert s._check_failed_job_logs() == 0
+    rec = s.failed_job_records["prodview"]["T2_CH_CERN"]["WF-A"][0]
+    assert "has_log" not in rec and "log_checked" not in rec
+
+    monkeypatch.setattr(state_mod, "EOS_LOG_BASE", str(tmp_path / "gone"))
+    assert s._check_failed_job_logs() == 0      # EOS not there: skipped

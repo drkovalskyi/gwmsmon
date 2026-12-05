@@ -12,7 +12,7 @@
 #   2. Clears __pycache__ so new code is picked up
 #   3. (--canary only) runs gwmsmon-collect --check against the live pool
 #   4. With --restart: stops services, installs unit files, starts services,
-#      verifies health (collector, web, MCP server)
+#      verifies health (collector, web, MCP server, why-idle timer)
 
 set -euo pipefail
 
@@ -106,10 +106,11 @@ STOP
 echo "==> Installing service files"
 ssh "$HOST" bash <<INSTALL
 RELOAD=false
-for svc in gwmsmon-collect gwmsmon-web gwmsmon-mcp; do
-  if ! diff -q "$REMOTE_BASE/systemd/\$svc.service" "/etc/systemd/system/\$svc.service" >/dev/null 2>&1; then
-    echo "  Updating \$svc.service"
-    sudo cp "$REMOTE_BASE/systemd/\$svc.service" "/etc/systemd/system/\$svc.service"
+for unit in gwmsmon-collect.service gwmsmon-web.service gwmsmon-mcp.service \
+            gwmsmon-why-idle.service gwmsmon-why-idle.timer; do
+  if ! diff -q "$REMOTE_BASE/systemd/\$unit" "/etc/systemd/system/\$unit" >/dev/null 2>&1; then
+    echo "  Updating \$unit"
+    sudo cp "$REMOTE_BASE/systemd/\$unit" "/etc/systemd/system/\$unit"
     RELOAD=true
   fi
 done
@@ -117,8 +118,8 @@ if [ "\$RELOAD" = true ]; then
   echo "  Reloading systemd daemon"
   sudo systemctl daemon-reload
 fi
-for svc in gwmsmon-collect gwmsmon-web gwmsmon-mcp; do
-  sudo systemctl is-enabled --quiet \$svc || sudo systemctl enable --quiet \$svc
+for unit in gwmsmon-collect gwmsmon-web gwmsmon-mcp gwmsmon-why-idle.timer; do
+  sudo systemctl is-enabled --quiet \$unit || sudo systemctl enable --quiet \$unit
 done
 INSTALL
 
@@ -128,6 +129,7 @@ ssh "$HOST" bash <<'START'
 sudo systemctl start gwmsmon-collect
 sudo systemctl start gwmsmon-web
 sudo systemctl start gwmsmon-mcp
+sudo systemctl start gwmsmon-why-idle.timer
 START
 
 # --- 7. Verify ---
@@ -155,6 +157,12 @@ else
   sudo journalctl -u gwmsmon-mcp -n 20 --no-pager
   ok=false
 fi
+if sudo systemctl is-active --quiet gwmsmon-why-idle.timer; then
+  echo "  why-idle timer: active"
+else
+  echo "  ERROR: why-idle timer not active"
+  ok=false
+fi
 [ "$ok" = true ] || exit 1
 VERIFY
 
@@ -172,7 +180,8 @@ for path in /prodview/ /analysisview/ /globalview/ /poolview/ /factoryview/ /sta
   fi
 done
 mcp_init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"deploy","version":"1"}}}'
-if ssh "$HOST" "curl -s -H 'Content-Type: application/json' -d '$mcp_init' http://127.0.0.1:5001/mcp" | grep -q '"protocolVersion"'; then
+mcp_reply=$(ssh "$HOST" "curl -s -H 'Content-Type: application/json' -d '$mcp_init' http://127.0.0.1:5001/mcp" || true)
+if [[ "$mcp_reply" == *'"protocolVersion"'* ]]; then
   echo "  /mcp OK"
 else
   echo "  WARNING: /mcp did not answer initialize"

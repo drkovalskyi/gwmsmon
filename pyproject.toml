@@ -23,6 +23,7 @@ test = [
 gwmsmon-collect = "gwmsmon.collector:main"
 gwmsmon-web = "gwmsmon.web:main"
 gwmsmon-mcp = "gwmsmon.mcp:main"
+gwmsmon-why-idle = "gwmsmon.why_idle:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

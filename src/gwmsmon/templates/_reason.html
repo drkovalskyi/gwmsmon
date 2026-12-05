@@ -1,0 +1,4 @@
+{# A reason for idle jobs (gwmsmon.mcp._reason): one point per line #}
+{% macro reason_points(reason) -%}
+<ul class="reason-details"><li>{{ reason.summary }}</li>{% for d in reason.details %}<li>{{ d }}</li>{% endfor %}</ul>
+{%- endmacro %}

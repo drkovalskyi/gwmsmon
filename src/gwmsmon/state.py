@@ -5,6 +5,7 @@ Each cycle, update() rebuilds the snapshot from fresh job data and
 appends to time-series for active entities.
 """
 
+import errno
 import json
 import logging
 import os
@@ -49,6 +50,7 @@ PRUNE_INACTIVE_DAYS = 30
 TS_FLUSH_PROGRESS_EVERY = 1000  # files between flush_timeseries progress calls
 EXIT_CODE_WINDOW = 7 * 86400       # retain 7 days of buckets
 EXIT_CODE_BUCKET = 600              # 10-minute bucket resolution
+FAILED_RECORDS_CAP = 5000           # failed-job records per site and request
 # How long to remember a completion counted from the queue, so its
 # history record is skipped when the job leaves the queue. Tier-0
 # schedds keep completed jobs 10 days.
@@ -1455,37 +1457,38 @@ class State:
                     rec_list = (_ensure(self.failed_job_records,
                                         "prodview", site)
                                 .setdefault(request, []))
-                    if len(rec_list) < 5000:
-                        starts = job.get("NumJobStarts", 1)
-                        # Extract short host from LastRemoteHost
-                        # Format: slot1_1@glidein_...@hostname.domain
-                        lrh = job.get("LastRemoteHost", "")
-                        host = lrh.rsplit("@", 1)[-1] if lrh else ""
-                        rec_list.append({
-                            "code": code_str,
-                            "task": job.get("WMAgent_SubTaskName", ""),
-                            "schedd": schedd_name,
-                            "jobid": job["WMAgent_JobID"],
-                            "retry": max(0, starts - 1),
-                            "ts": int(completion),
-                            "wall": round(job.get(
-                                "RemoteWallClockTime", 0)),
-                            "rss_mb": round(job.get(
-                                "ResidentSetSize", 0) / 1024),
-                            "disk_mb": round(job.get(
-                                "DiskUsage", 0) / 1024),
-                            "req_mem": job.get("RequestMemory", 0),
-                            "req_disk_mb": round(job.get(
-                                "RequestDisk", 0) / 1024),
-                            "cpus": job.get("CpusProvisioned", 0),
-                            "host": host,
-                            "cmssw_time": round(job.get(
-                                "ChirpCMSSWElapsed", 0)),
-                            "cmssw_events": job.get(
-                                "ChirpCMSSWEvents", 0),
-                            "cmssw_done": bool(job.get(
-                                "ChirpCMSSWDone", False)),
-                        })
+                    # at the cap, the oldest go: new failures matter more
+                    del rec_list[:max(0, len(rec_list) - FAILED_RECORDS_CAP + 1)]
+                    starts = job.get("NumJobStarts", 1)
+                    # Extract short host from LastRemoteHost
+                    # Format: slot1_1@glidein_...@hostname.domain
+                    lrh = job.get("LastRemoteHost", "")
+                    host = lrh.rsplit("@", 1)[-1] if lrh else ""
+                    rec_list.append({
+                        "code": code_str,
+                        "task": job.get("WMAgent_SubTaskName", ""),
+                        "schedd": schedd_name,
+                        "jobid": job["WMAgent_JobID"],
+                        "retry": max(0, starts - 1),
+                        "ts": int(completion),
+                        "wall": round(job.get(
+                            "RemoteWallClockTime", 0)),
+                        "rss_mb": round(job.get(
+                            "ResidentSetSize", 0) / 1024),
+                        "disk_mb": round(job.get(
+                            "DiskUsage", 0) / 1024),
+                        "req_mem": job.get("RequestMemory", 0),
+                        "req_disk_mb": round(job.get(
+                            "RequestDisk", 0) / 1024),
+                        "cpus": job.get("CpusProvisioned", 0),
+                        "host": host,
+                        "cmssw_time": round(job.get(
+                            "ChirpCMSSWElapsed", 0)),
+                        "cmssw_events": job.get(
+                            "ChirpCMSSWEvents", 0),
+                        "cmssw_done": bool(job.get(
+                            "ChirpCMSSWDone", False)),
+                    })
 
             # analysisview: jobs from crabschedd
             if schedd_type == "crabschedd":
@@ -2006,7 +2009,11 @@ class State:
                 views_to_flush.append(view)
 
         t_logs = time.perf_counter()
-        n_logs = self._check_failed_job_logs()
+        try:   # a bad record must not stop the flushes and state saves
+            n_logs = self._check_failed_job_logs()
+        except Exception:
+            log.exception("failed-job log lookups failed")
+            n_logs = 0
         log.info("failed-job logs: %d EOS lookups in %.1fs", n_logs,
                  time.perf_counter() - t_logs)
 
@@ -2048,6 +2055,15 @@ class State:
         of a 100s step, 2026-11-23). Returns the number of lookups."""
         now = time.time()
         n = 0
+        # Only a missing file is a missing log. EOS itself failing (an
+        # expired ticket, a dead mount) says nothing about the logs, and
+        # marking them missing would be final for records over a day old
+        # (_log_check_due): stop, and leave the records as they are.
+        try:
+            os.stat(EOS_LOG_BASE)
+        except OSError as e:
+            log.warning("EOS log lookups skipped: %s", e)
+            return 0
         for sites in self.failed_job_records.values():
             for wfs in sites.values():
                 for wf, records in wfs.items():
@@ -2055,7 +2071,8 @@ class State:
                     for r in records:
                         if not _log_check_due(r, now):
                             continue
-                        task_short = r.get("task", "").rsplit("/", 1)[-1]
+                        task_short = str(r.get("task") or "").rsplit(
+                            "/", 1)[-1]
                         eos_path = (f"{eos_base}/{wf}/{task_short}/"
                                     f"{r.get('schedd', '')}-"
                                     f"{r.get('jobid', 0)}-"
@@ -2064,7 +2081,14 @@ class State:
                             sz = os.path.getsize(eos_path)
                             r["has_log"] = True
                             r["log_mb"] = round(sz / 1024 / 1024, 1)
-                        except OSError:
+                        except OSError as e:
+                            if e.errno not in (errno.ENOENT, errno.ENOTDIR):
+                                log.warning("EOS log lookups stopped after "
+                                            "%d: %s", n, e)
+                                return n
+                            r["has_log"] = False
+                            r.pop("log_mb", None)
+                        except ValueError:   # a NUL in a name: no file
                             r["has_log"] = False
                             r.pop("log_mb", None)
                         r["log_checked"] = now
@@ -2714,7 +2738,10 @@ class State:
                 _atomic_json(os.path.join(
                     sites_dir, f"{safe_site}_failed_jobs.json"), {
                     "updated": self.updated,
-                    "requests": wfs,
+                    "requests": {wf: [{k: v for k, v in r.items()
+                                       if k != "log_checked"}
+                                      for r in records]
+                                 for wf, records in wfs.items()},
                 })
                 for wf, records in wfs.items():
                     for r in records:
@@ -3388,6 +3415,21 @@ class State:
                     "updated": self.updated,
                     "requests": reqs,
                 })
+            # A site without jobs now keeps no file: it would show its
+            # last requests as current (T2_US_PURDUE's from April, seen
+            # 2026-12-05). Exit codes, failed jobs and histograms are
+            # the exit-code flush's.
+            if os.path.isdir(site_dir):
+                live = {f"{s.replace('/', '_')}.json" for s in site_index}
+                for fn in os.listdir(site_dir):
+                    if (fn.endswith(".json") and fn not in live
+                            and not fn[:-5].endswith(
+                                ("_exit_codes", "_failed_jobs",
+                                 "_histogram"))):
+                        try:
+                            os.remove(os.path.join(site_dir, fn))
+                        except FileNotFoundError:
+                            pass
 
             # Site summary with RequestCount
             site_data = view_data.get("sites", {})
@@ -3801,7 +3843,7 @@ def _atomic_pickle(path, data):
         with os.fdopen(fd, "wb") as f:
             pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
         os.rename(tmp, path)
-    except Exception:
+    except BaseException:   # a kill's SystemExit too: no orphan
         try:
             os.unlink(tmp)
         except OSError:
@@ -3819,7 +3861,7 @@ def _atomic_json(path, data):
         with os.fdopen(fd, "w") as f:
             json.dump(data, f, separators=(",", ":"))
         os.rename(tmp, path)
-    except Exception:
+    except BaseException:   # a kill's SystemExit too: no orphan
         try:
             os.unlink(tmp)
         except OSError:

@@ -15,8 +15,10 @@ from flask import (Flask, abort, render_template, redirect, request,
                    send_from_directory, url_for)
 
 from gwmsmon import config
+from gwmsmon import mcp as tools
 from gwmsmon.exitcodes import describe as _describe_exit_code
-from gwmsmon.state import EXIT_CODE_STATE_FILE, eos_log_dir, zero_live_counts
+from gwmsmon.state import (EXIT_CODE_STATE_FILE, _prio_block, eos_log_dir,
+                           zero_live_counts)
 
 log = logging.getLogger(__name__)
 
@@ -178,6 +180,22 @@ def create_app(config_path="/etc/gwmsmon.conf"):
 
     app.jinja_env.filters["fmt"] = _format_number
     app.jinja_env.globals["views"] = VIEWS
+    app.jinja_env.globals["reason_titles"] = tools.REASON_TITLES
+
+    # The MCP's tools over prodview, for the why-idle sections on the
+    # overview, request and site pages: what the MCP answers, shown.
+    prod_tools = tools.Files(
+        cfg.get("prodview", "basedir"),
+        {v: cfg.get(v, "basedir") for v in ("poolview", "factoryview")})
+
+    def _tool(fn, *args, **kwargs):
+        try:
+            return fn(prod_tools, "", *args, **kwargs)
+        except tools.ToolError:
+            return None
+        except Exception:
+            log.exception("%s failed", fn.__name__)
+            return None
 
     @app.after_request
     def _security_headers(resp):
@@ -360,6 +378,8 @@ def create_app(config_path="/etc/gwmsmon.conf"):
         updated = summary.get("updated", 0)
 
         priorities = summary.get("priorities", {}) if view == "prodview" else {}
+        idle_hp = _idle_high_priority(request.args.get(
+            "wprio", default=85000, type=int)) if view == "prodview" else None
 
         fairshare = {}
         fairshare_totals = {"Running": 0, "CpusInUse": 0}
@@ -396,6 +416,8 @@ def create_app(config_path="/etc/gwmsmon.conf"):
             wf_completion=wf_completion,
             schedds=summary.get("schedds", {}),
             priorities=priorities,
+            idle_hp=idle_hp,
+            hpidle_details=request.cookies.get("hpidle_details") != "0",
             fairshare=fairshare,
             fairshare_totals=fairshare_totals,
             updated=updated,
@@ -403,6 +425,36 @@ def create_app(config_path="/etc/gwmsmon.conf"):
             updated_ts=updated,
             entity_url_prefix=entity_url_prefix,
         )
+
+    def _idle_high_priority(min_priority):
+        """Requests at or above min_priority with idle main jobs, for the
+        overview's high-priority idle tab: the MCP's waiting with any running
+        share (since when idle, and the reason), marked where waiting (5%
+        or less running, since when)."""
+        idle = _tool(tools.waiting, min_priority=min_priority,
+                     max_running_share=1.0, limit=2000)
+        if idle is None:
+            return None
+        waiting = {r["request"]: r for r in (_tool(
+            tools.waiting, min_priority=min_priority, limit=2000)
+            or {}).get("requests", [])}
+        rows = []
+        for r in idle["requests"]:
+            run, idle_c = r["running_cores"], r["idle_cores"]
+            row = dict(r, running_share=(run / (run + idle_c)
+                                         if run + idle_c else 0))
+            w = waiting.get(r["request"])
+            if w:
+                row["waiting_hours_5pct"] = w["waiting_hours"]
+            rows.append(row)
+        return {"rows": rows, "min_priority": min_priority,
+                "n_requests": idle["waiting_requests"],
+                "why_age": idle.get("why_idle_age_seconds"),
+                "idle_cores": idle["waiting_idle_cores"],
+                "production": idle["production"],
+                "by_reason": idle.get("by_reason", {}),
+                "n_waiting": len(waiting),
+                "data_as_of": idle.get("data_as_of")}
 
     @app.route("/globalview/group/<name>")
     def group_detail(name):
@@ -752,6 +804,8 @@ def create_app(config_path="/etc/gwmsmon.conf"):
 
         prio_info = subtasks.get("_priority", {})
         metadata = detail.get("subtasks", {}).get("_metadata", {})
+        wf_info = (_tool(tools.workflow, name, hours=1)
+                   if view == "prodview" and name in workflows else None)
 
         # Compute request-level totals from subtasks
         req_totals = {"Running": 0, "MatchingIdle": 0,
@@ -788,6 +842,7 @@ def create_app(config_path="/etc/gwmsmon.conf"):
             exit_codes=exit_codes,
             site_exit_codes=site_exit_codes,
             sites=sorted_sites,
+            wf_info=wf_info,
             updated=updated,
             freshness=_freshness(updated),
             updated_ts=updated,
@@ -943,6 +998,19 @@ def create_app(config_path="/etc/gwmsmon.conf"):
         summary = _load_json(basedir, "summary.json")
         updated = summary.get("updated", 0)
 
+        site_info = req_prio = None
+        if view == "prodview":
+            site_info = _tool(tools.site, name)
+            if site_info and site_info.get("running_cores_by_priority"):
+                site_info["blocks_of"] = {
+                    p: _prio_block(int(p)) for p in
+                    site_info["running_cores_by_priority"]["main"]}
+            try:
+                req_prio = {r: v["priority"]
+                            for r, v in prod_tools.requests()[1].items()}
+            except Exception:   # unreadable data: the page without it
+                req_prio = {}
+
         return render_template(
             "site.html",
             view=view,
@@ -955,6 +1023,8 @@ def create_app(config_path="/etc/gwmsmon.conf"):
             site_exit_codes=site_exit_codes,
             site_ec_7d=site_ec_7d,
             failed_requests=failed_requests,
+            site_info=site_info,
+            req_prio=req_prio,
             updated=updated,
             freshness=_freshness(updated),
             updated_ts=updated,
@@ -1327,6 +1397,8 @@ def create_app(config_path="/etc/gwmsmon.conf"):
         elif kind == "site_priorities" and len(parts) == 2:
             # Per-site priority breakdown
             site_name = parts[1]
+            if not tools._NAME_RE.match(site_name):
+                abort(404)
             ts_dir = os.path.join(basedir, "timeseries")
             blocks = ["B0", "B1", "B2", "B3", "B4", "B5", "B6", "B7"]
             combined = {}
@@ -1335,6 +1407,16 @@ def create_app(config_path="/etc/gwmsmon.conf"):
                 data = _load_json(ts_dir, fname)
                 if data.get("series"):
                     combined[block] = data["series"]
+            if request.args.get("special"):
+                # Special jobs apart: B0 holds them all (spec G2)
+                special = _load_json(
+                    ts_dir, f"site_priority_{site_name}_Special.json").get(
+                    "series", {})
+                if special.get("CpusInUse") and "B0" in combined:
+                    combined["Special"] = special
+                    combined["B0"] = {"CpusInUse": _series_minus(
+                        combined["B0"].get("CpusInUse", {"t": [], "v": []}),
+                        special["CpusInUse"])}
             from flask import jsonify
             resp = jsonify(combined)
             resp.headers["Cache-Control"] = "max-age=120, public"
@@ -1500,6 +1582,18 @@ def _factoryview_site_detail(cfg, name):
         freshness=_freshness(updated),
         updated_ts=updated,
     )
+
+
+def _series_minus(a, b):
+    """Series a minus series b, at a's samples. Sparse series hold their
+    value until the next sample (zeros are stored where they go silent)."""
+    out_v, j, cur = [], 0, 0
+    for t, v in zip(a["t"], a["v"]):
+        while j < len(b["t"]) and b["t"][j] <= t:
+            cur = b["v"][j]
+            j += 1
+        out_v.append(max(0, v - cur))
+    return {"t": list(a["t"]), "v": out_v}
 
 
 def _subtask_total(subtasks, key):

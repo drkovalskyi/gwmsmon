@@ -112,3 +112,21 @@ def test_request_page_of_inactive_workflow_shows_zero(tmp_path, cfg_path):
     assert stats["Running Jobs"] == "0"
     assert stats["CPUs in Use"] == "0"
     assert "T2_CH_CERN" not in html  # no live sites, no completions
+
+
+def test_quiet_site_loses_its_site_file(tmp_path, cfg_path):
+    cfg = gw_config.load(cfg_path)
+    s = State()
+    s.update([_job("WF-A")], summary_ads={}, factory_data={})
+    s.flush_snapshot(cfg)
+    sites = tmp_path / "prodview" / "_sites"
+    assert (sites / "T2_CH_CERN.json").exists()
+    (sites / "T2_CH_CERN_exit_codes.json").write_text("{}")   # not its own
+
+    job = dict(_job("WF-A"), MATCH_GLIDEIN_CMSSite="T1_US_FNAL",
+               DESIRED_Sites="T1_US_FNAL")
+    s.update([job], summary_ads={}, factory_data={})
+    s.flush_snapshot(cfg)
+    assert not (sites / "T2_CH_CERN.json").exists()
+    assert (sites / "T1_US_FNAL.json").exists()
+    assert (sites / "T2_CH_CERN_exit_codes.json").exists()

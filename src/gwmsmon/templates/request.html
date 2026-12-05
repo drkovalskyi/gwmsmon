@@ -77,6 +77,100 @@
 </details>
 {% endif %}
 
+{% if wf_info %}
+{% set why = wf_info.why_idle %}
+{% set mj = wf_info.main_jobs %}{% set sj = wf_info.special_jobs %}
+{% from "_reason.html" import reason_points %}
+<details class="section" open data-section="prodview_req_whyidle" id="why-idle">
+  <summary><h2>Why Idle</h2></summary>
+  {% if wf_info.reason %}
+  <div class="why-reason"><b>Reason: {{ wf_info.reason.title }}</b>{% if why and why.configurations|length > 1 %} <span class="muted">(largest configuration)</span>{% endif %}{{ reason_points(wf_info.reason) }}</div>
+  {% endif %}
+  <table class="data-table compact req-table">
+    <thead><tr><th>Jobs</th><th data-sort="num">Running</th><th data-sort="num">Idle</th><th data-sort="num">CPUs Use</th><th data-sort="num">CPUs Pend</th></tr></thead>
+    <tbody>
+      <tr><td>Main (request priority {{ wf_info.priority|fmt }})</td><td>{{ mj.running_jobs|fmt }}</td><td>{{ mj.idle_jobs|fmt }}</td><td>{{ mj.running_cores|fmt }}</td><td>{{ mj.idle_cores|fmt }}</td></tr>
+      <tr><td title="JobPrio of 10,000,000 and more: ahead of every main job by design">Special (Merge, Cleanup, LogCollect)</td><td>{{ sj.running_jobs|fmt }}</td><td>{{ sj.idle_jobs|fmt }}</td><td>{{ sj.running_cores|fmt }}</td><td>{{ sj.idle_cores|fmt }}</td></tr>
+    </tbody>
+  </table>
+
+  {% if why %}
+  <details class="section why-details" open data-section="prodview_req_whyidle_details">
+  <summary><h2>Details</h2></summary>
+  <p class="section-note">Slot snapshot {{ why.as_of }} ({{ (why.age_seconds / 60)|round|int }} min ago), every 30 minutes: for each configuration of the idle main jobs, one of its idle jobs matched against every slot gwmsmon can read (the global pool and the CERN pool; not HEPCloud), by HTCondor's own matching (the job's Requirements and the pilot's START).</p>
+  {% for c in why.configurations %}
+  {% set sl = wf_info.site_lists.get(c.sites, []) %}
+  <div class="why-config">
+    <h3>Configuration {{ loop.index }}: {{ c.cores }} cores, {{ (c.memory_mb / 1000)|round(1) }} GB memory, {{ (c.disk_kb / 1000000)|round(1) }} GB disk, {{ (c.walltime_min / 60)|round(1) }} h &mdash; {{ c.idle_jobs|fmt }} idle, {{ c.running_jobs|fmt }} running</h3>
+    {% if c.reason and why.configurations|length > 1 %}<div class="why-reason"><b>{{ c.reason.title }}</b>{{ reason_points(c.reason) }}</div>{% endif %}
+    <div class="stats-row">
+      <div class="stat"><div class="stat-value">{{ c.slots_fit|fmt }}</div><div class="stat-label">Slots that fit</div></div>
+      <div class="stat"><div class="stat-value {% if not c.slots_fit_free %}warn{% endif %}">{{ c.slots_fit_free|fmt }}</div><div class="stat-label">of them free</div></div>
+      <div class="stat"><div class="stat-value">{{ c.pilots_could_fit|fmt }} / {{ c.pilots_at_sites|fmt }}</div><div class="stat-label">Pilots that could take it</div></div>
+      {% if c.rules_out_most %}<div class="stat"><div class="stat-value">{{ c.rules_out_most.requirement }}</div><div class="stat-label">Rules out most pilots ({{ c.rules_out_most.pilots|fmt }})</div></div>{% endif %}
+      <div class="stat" title="Slots that pass the attribute checks but that HTCondor's matching refuses: the pilot's START (pilots reserved to a group, for one) or the job's own Requirements"><div class="stat-value">{{ c.rejected_by_matching|fmt }}</div><div class="stat-label">Refused by HTCondor's matching</div></div>
+      {% if c.unchecked %}<div class="stat"><div class="stat-value">{{ c.unchecked|fmt }}</div><div class="stat-label">Unchecked slots</div></div>{% endif %}
+    </div>
+    <div class="why-grid">
+      <div>
+        <h4>What rules slots out, at its {{ sl|length }} sites</h4>
+        <table class="data-table compact req-table">
+          <thead><tr><th>Requirement</th><th data-sort="num" title="Slots as they are now: dynamic slots busy with jobs of another size fail cores">Slots now</th><th data-sort="num" title="Pilots (partitionable and static slots) whatever runs on them: total cores, memory, disk">Pilots for good</th></tr></thead>
+          <tbody>
+          {% for k, label in [('cores', 'Cores'), ('memory', 'Memory'), ('disk', 'Disk'), ('walltime', 'Wall time before pilot ends'), ('retiring', 'Pilot retiring'), ('draining', 'Node draining')] %}
+          <tr><td>{{ label }}</td><td>{{ c.ruled_out_at_sites.get(k, 0)|fmt }}</td><td>{{ c.pilots_ruled_out.get(k, 0)|fmt }}</td></tr>
+          {% endfor %}
+          <tr style="color:var(--text-muted)"><td>Slots / pilots at its sites</td><td>{{ c.slots_at_sites|fmt }}</td><td>{{ c.pilots_at_sites|fmt }}</td></tr>
+          </tbody>
+        </table>
+      </div>
+      {% set run = c.get('cores_running_at_fitting_sites') %}
+      {% if run %}
+      <div>
+        <h4>Running at the sites with fitting slots</h4>
+        <table class="data-table compact req-table">
+          <thead><tr><th>Work</th><th data-sort="num">CPUs</th></tr></thead>
+          <tbody>
+          {% for k, label in [('higher_priority_production', 'Production, higher priority'), ('same_priority_others_production', 'Production, same priority, others'), ('this_request_production', 'This request'), ('lower_priority_production', 'Production, lower priority'), ('special_jobs_production', 'Special jobs (any request)'), ('analysis', 'Analysis'), ('tier0', 'Tier-0')] %}
+          <tr><td>{{ label }}</td><td>{{ run.get(k, 0)|fmt }}</td></tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% endif %}
+      <div>
+        <h4>Fitting slots by site</h4>
+        <table class="data-table compact req-table">
+          <thead><tr><th>Site</th><th data-sort="num">Fit</th><th data-sort="num">Free</th></tr></thead>
+          <tbody>
+          {% for site, f in c.fit_by_site.items() %}
+          <tr><td><a href="/prodview/site/{{ site }}">{{ site }}</a></td><td>{{ f.slots|fmt }}</td><td>{{ f.free|fmt }}</td></tr>
+          {% endfor %}
+          {% if c.fit_sites_not_listed %}<tr style="color:var(--text-muted)"><td colspan="3">{{ c.fit_sites_not_listed }} more sites</td></tr>{% endif %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <table class="data-table compact why-facts">
+      <tbody>
+      {% if c.sites_without_slots %}<tr><td>No slots in the pool</td><td>{{ c.sites_without_slots|join(', ') }}</td></tr>{% endif %}
+      {% if c.sites_not_visible %}<tr><td>Slots not visible to gwmsmon</td><td>{{ c.sites_not_visible|join(', ') }} (production runs there; their pool's collector does not answer)</td></tr>{% endif %}
+      <tr><td>Sites ({{ sl|length }})</td><td>{{ sl|join(', ') }}</td></tr>
+      <tr><td>Subtask</td><td>{{ c.subtask }}</td></tr>
+      <tr><td>Schedds</td><td>{% for n in c.schedds %}{% set st = (c.schedds_state or {}).get(n) %}{{ n }}{% if st %} ({{ st.running_jobs|fmt }} of {{ st.max_jobs_running|fmt }} jobs running, duty cycle {{ (100 * st.duty_cycle)|round|int }}%, {{ st.waiting_to_send_input|fmt }} waiting to send input){% endif %}{% if not loop.last %}; {% endif %}{% endfor %}</td></tr>
+      {% if c.pilots_at_its_sites %}<tr><td>Pilots at its sites</td><td>{{ c.pilots_at_its_sites.running|fmt }} running, {{ c.pilots_at_its_sites.queued|fmt }} queued, {{ c.pilots_at_its_sites.held|fmt }} held (factories)</td></tr>{% endif %}
+      <tr><td>Job matched</td><td>{{ c.job }}</td></tr>
+      </tbody>
+    </table>
+  </div>
+  {% endfor %}
+  </details>
+  {% elif not wf_info.reason %}
+  {% for n in wf_info.notes if 'why_idle' in n and 'reason is' not in n %}<p class="section-note">{{ n }}</p>{% endfor %}
+  {% endif %}
+</details>
+{% endif %}
+
 {# Only show charts if there's recent timeseries data #}
 {% if req_totals.get('Running', 0) or req_totals.get('MatchingIdle', 0) or (exit_codes and exit_codes.get('total', 0)) %}
 <div class="graphs-row">

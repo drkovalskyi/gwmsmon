@@ -58,8 +58,55 @@
   <div class="chart" data-src="/{{ view }}/tsdata/site/{{ name }}" data-interval="weekly"></div>
   <div class="chart" data-src="/{{ view }}/json/_sites/{{ name|replace('/', '_') }}_histogram.json" data-chart-type="histogram"></div>
   <div class="chart" data-src="/{{ view }}/json/_sites/{{ name|replace('/', '_') }}_histogram.json" data-chart-type="efficiency"></div>
-  <div class="chart" data-src="/{{ view }}/tsdata/site_priorities/{{ name }}" data-chart-type="stacked" data-interval="weekly" data-stacked-metric="CpusInUse" data-stacked-label="CPUs by Priority"></div>
+  <div class="chart" data-src="/{{ view }}/tsdata/site_priorities/{{ name }}{% if site_info %}?special=1{% endif %}" data-chart-type="stacked" data-interval="weekly" data-stacked-metric="CpusInUse" data-stacked-label="CPUs by Priority"></div>
 </div>
+
+{% if site_info %}
+{% set rp = site_info.get('running_cores_by_priority') %}
+<details class="section" open data-section="prodview_site_priority_now">
+  <summary><h2>Running by Priority, Now</h2></summary>
+  <p class="section-note">Production cores running at {{ name }} by the request's priority: main jobs by their JobPrio, special jobs (Merge, Cleanup, LogCollect; JobPrio of 10,000,000 and more, ahead of every main job) apart. The chart above shows them apart too since 2026-12-04; before that B0 holds both.</p>
+  <div class="why-grid">
+    {% if rp %}
+    {% set total = rp.special + (rp.main.values()|sum) %}
+    <div>
+      <table class="data-table compact">
+        <thead><tr><th>Request Priority</th><th>Block</th><th>CPUs</th><th>Share</th></tr></thead>
+        <tbody>
+        {% if rp.special %}<tr><td>Special jobs</td><td>B0</td><td style="text-align:right">{{ rp.special|fmt }}</td><td style="text-align:right">{{ (100 * rp.special / total)|round(1) if total else 0 }}%</td></tr>{% endif %}
+        {% for prio, cores in rp.main.items() %}
+        <tr><td style="text-align:right">{{ prio|int|fmt }}</td><td>{{ site_info.blocks_of.get(prio, '') }}</td><td style="text-align:right">{{ cores|fmt }}</td><td style="text-align:right">{{ (100 * cores / total)|round(1) if total else 0 }}%</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+    <div>
+      <h4>All CPUs running at the site</h4>
+      <table class="data-table compact">
+        <tbody>
+        {% for k, label in [('production', 'Production'), ('analysis', 'Analysis'), ('tier0', 'Tier-0'), ('other', 'Other')] %}
+        <tr><td>{{ label }}</td><td style="text-align:right">{{ site_info.all_running_cores_by_category.get(k, 0)|fmt }}</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% if site_info.top_waiting %}
+    <div>
+      <h4>Requests with idle jobs that may run here (largest)</h4>
+      <table class="data-table compact sortable" data-sort-default="2:desc">
+        <thead><tr><th>Request</th><th data-sort="num">Priority</th><th data-sort="num">CPUs Pend</th><th data-sort="num">CPUs Use here</th></tr></thead>
+        <tbody>
+        {% for r in site_info.top_waiting %}
+        <tr><td><a href="/prodview/request/{{ r.request|urlencode }}">{{ r.request }}</a></td><td style="text-align:right">{{ (r.priority or 0)|fmt }}</td><td style="text-align:right">{{ r.idle_cores|fmt }}</td><td style="text-align:right">{{ r.running_cores|fmt }}</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+  </div>
+</details>
+{% endif %}
 
 {% set any_completions = site_completion.get('3h', {}).get('total', 0) > 0 or site_completion.get('24h', {}).get('total', 0) > 0 or site_completion.get('7d', {}).get('total', 0) > 0 %}
 {% if any_completions %}
@@ -152,6 +199,7 @@
       <th data-sort="num">Fail %</th>
       <th data-sort="num">CPU Eff (3h)</th>
       <th data-sort="num">Proc Eff (3h)</th>
+      {% if req_prio is not none %}<th data-sort="num" title="The request's priority: its main jobs' JobPrio">Priority</th>{% endif %}
     </tr></thead>
     <tbody>
     {% for req_name, data in requests %}
@@ -167,6 +215,7 @@
       <td class="{% if sec.get('failure_rate', 0) > 0.05 %}warn{% endif %}">{% if sec.get('total', 0) %}{{ (sec.failure_rate * 100)|round(1) }}%{% endif %}</td>
       <td class="{% if sec.get('running_eff', 0) and sec.running_eff < 0.5 %}warn{% endif %}">{% if sec.get('total', 0) %}{{ (sec.get('running_eff', 0) * 100)|round(1) }}%{% endif %}</td>
       <td class="{% if sec.get('processing_eff', 0) and sec.processing_eff < 0.8 %}warn{% endif %}">{% if sec.get('total', 0) %}{{ (sec.get('processing_eff', 0) * 100)|round(1) }}%{% endif %}</td>
+      {% if req_prio is not none %}<td>{{ req_prio.get(req_name, '')|fmt }}</td>{% endif %}
     </tr>
     {% endfor %}
     </tbody>

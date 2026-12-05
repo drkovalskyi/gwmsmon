@@ -29,16 +29,38 @@ TasksMax=128
 # 2026-09-14..10-01 without saving the exit-code state.
 WatchdogSec=3600
 NotifyAccess=main
-# Stop quickly if SIGTERM doesn't get a clean exit — escalate to SIGKILL.
-TimeoutStopSec=30
+# SIGTERM stops the collector at the next phase boundary, then it saves
+# its state: the longest phase is the history query (its 300 s deadline),
+# the save up to a minute. Killed mid-write (TimeoutStopSec=30, every
+# deploy until 2026-12-05) it lost its cycle and left temp files.
+TimeoutStopSec=420
 KillMode=mixed
+# Sandbox (audit 2026-12-05): the account has sudo and a login, so no
+# service may write its home (SSH keys, login scripts, the Python
+# packages in ~/.local) or read the EOS keytab (only its kinit cron job
+# needs it); the rest of the system is read-only
+ProtectSystem=strict
+InaccessiblePaths=/var/lib/gwmsmon/.ssh /etc/gwmsmon-eos.keytab
 PrivateTmp=yes
 ProtectHome=yes
 NoNewPrivileges=yes
+CapabilityBoundingSet=
 ProtectClock=yes
 ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# The views' files (/var/www is a symlink to /data/www, which systemd
+# does not follow here); the lock in its runtime directory. No
+# PrivateDevices: multiprocessing's semaphores live in /dev/shm.
+ReadWritePaths=/data/www
+RuntimeDirectory=gwmsmon-collect
 
 [Install]
 WantedBy=multi-user.target

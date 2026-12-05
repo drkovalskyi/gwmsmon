@@ -26,6 +26,19 @@ if (_tb) _tb.addEventListener('click', toggleTheme);
   });
 })();
 
+// High-priority idle tab: details shown or not, remembered (the page
+// renders the remembered state; this keeps it)
+(function() {
+  var box = document.getElementById('hpidle-details-toggle');
+  var table = document.getElementById('hpidle-table');
+  if (!box || !table) return;
+  box.addEventListener('change', function() {
+    table.classList.toggle('hide-details', !box.checked);
+    document.cookie = 'hpidle_details=' + (box.checked ? '1' : '0') +
+      ';path=/;max-age=31536000;SameSite=Lax';
+  });
+})();
+
 // Tab switching with URL hash support
 (function() {
   function activateTab(tabId) {
@@ -1537,12 +1550,25 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     '#8ab2df', '#86c9bf', '#ae9ad8', '#bbc7cd'
   ];
   var BLOCKS = ['B0','B1','B2','B3','B4','B5','B6','B7'];
+  var SPECIAL_COLOR = '#6d4c41', SPECIAL_FILL = '#b6a5a0';
   var BLOCK_LABELS = {
     B0:'\u2265130K', B1:'110\u2013130K', B2:'90\u2013110K', B3:'85\u201390K',
     B4:'80\u201385K', B5:'70\u201380K', B6:'63\u201370K', B7:'<63K'
   };
 
   function renderStackedChart(el, blockData, metric, label) {
+    // Special jobs (Merge, Cleanup, LogCollect) apart when the data has
+    // them: below B0, which then holds main jobs only
+    var blocks = BLOCKS.slice(), colors = BLOCK_COLORS.slice();
+    var fills = BLOCK_FILLS.slice(), labels = {};
+    Object.keys(BLOCK_LABELS).forEach(function(k) { labels[k] = BLOCK_LABELS[k]; });
+    if (blockData.Special) {
+      blocks.unshift('Special');
+      colors.unshift(SPECIAL_COLOR);
+      fills.unshift(SPECIAL_FILL);
+      labels.Special = 'Special jobs';
+      labels.B0 = '\u2265130K main';
+    }
     var interval = INTERVALS[el.dataset.interval] || INTERVALS.hourly;
     var loader = el.querySelector('.chart-loading');
     if (loader) loader.remove();
@@ -1560,7 +1586,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     // most-recent sample before the window for left-edge interpolation
     var tSet = {};
     var lastBefore = {};
-    BLOCKS.forEach(function(b) {
+    blocks.forEach(function(b) {
       var s = (blockData[b] || {})[metric] || {t:[],v:[]};
       for (var i = 0; i < s.t.length; i++) {
         if (s.t[i] >= xMin) tSet[s.t[i]] = true;
@@ -1577,7 +1603,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
 
     // Build per-block raw value arrays aligned to timestamps
     // blockArrays[0]=B0, blockArrays[7]=B7
-    var blockArrays = BLOCKS.map(function(b) {
+    var blockArrays = blocks.map(function(b) {
       var s = (blockData[b] || {})[metric] || {t:[],v:[]};
       var m = {};
       for (var i = 0; i < s.t.length; i++) m[s.t[i]] = s.v[i];
@@ -1607,10 +1633,10 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     // Build cumulative stack for visible blocks
     function buildBlockStack(visibleSet) {
       var cum = [];
-      for (var i = 0; i < BLOCKS.length; i++) {
+      for (var i = 0; i < blocks.length; i++) {
         var prev = i > 0 ? cum[i - 1] : null;
         var arr = new Float64Array(n);
-        var show = visibleSet ? visibleSet.has(BLOCKS[i]) : true;
+        var show = visibleSet ? visibleSet.has(blocks[i]) : true;
         for (var j = 0; j < n; j++) {
           arr[j] = (show ? blockArrays[i][j] : 0) + (prev ? prev[j] : 0);
         }
@@ -1618,22 +1644,22 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
       }
       // uPlot data: series 1=outermost (total), series 8=innermost (B0)
       var d = [tsArr];
-      for (var i = BLOCKS.length - 1; i >= 0; i--) d.push(cum[i]);
-      return { data: d, yMax: alignedCpusMax(arrMax(cum[BLOCKS.length - 1])) };
+      for (var i = blocks.length - 1; i >= 0; i--) d.push(cum[i]);
+      return { data: d, yMax: alignedCpusMax(arrMax(cum[blocks.length - 1])) };
     }
 
     var initial = buildBlockStack(null);
 
     var uSeries = [{}];
-    for (var si = 1; si <= BLOCKS.length; si++) {
-      var bi = BLOCKS.length - si;
+    for (var si = 1; si <= blocks.length; si++) {
+      var bi = blocks.length - si;
       uSeries.push({
         scale: 'y',
-        stroke: BLOCK_COLORS[bi],
-        fill: BLOCK_FILLS[bi],
+        stroke: colors[bi],
+        fill: fills[bi],
         width: 1.5,
-        label: BLOCK_LABELS[BLOCKS[bi]] || BLOCKS[bi],
-        _color: BLOCK_COLORS[bi],
+        label: labels[blocks[bi]] || blocks[bi],
+        _color: colors[bi],
         points: { show: false },
       });
     }
@@ -1655,10 +1681,10 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
             var d = new Date(ts * 1000);
             var time = ('0'+d.getHours()).slice(-2) + ':' + ('0'+d.getMinutes()).slice(-2);
             var html = '<b>' + d.toLocaleDateString() + ' ' + time + '</b>';
-            for (var bi = 0; bi < BLOCKS.length; bi++) {
+            for (var bi = 0; bi < blocks.length; bi++) {
               var val = blockArrays[bi][idx];
               if (val > 0) {
-                html += '<br><span style="color:' + BLOCK_COLORS[bi] + '">\u25CF</span> ' + (BLOCK_LABELS[BLOCKS[bi]] || BLOCKS[bi]) + ': ' + fmtCount(val);
+                html += '<br><span style="color:' + colors[bi] + '">\u25CF</span> ' + (labels[blocks[bi]] || blocks[bi]) + ': ' + fmtCount(val);
               }
             }
             tip.innerHTML = html;
@@ -1713,14 +1739,14 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     legendDiv.style.cssText = 'display:flex;gap:8px;justify-content:center;padding:4px 0;font-size:11px;cursor:pointer;flex-wrap:wrap';
     var soloMode = null;
 
-    BLOCKS.forEach(function(block, bi) {
+    blocks.forEach(function(block, bi) {
       // Skip blocks with no data
       var hasData = false;
       for (var j = 0; j < n; j++) { if (blockArrays[bi][j] > 0) { hasData = true; break; } }
       if (!hasData) return;
 
       var item = document.createElement('span');
-      item.innerHTML = '<span style="color:' + BLOCK_COLORS[bi] + '">\u25CF</span> ' + (BLOCK_LABELS[block] || block);
+      item.innerHTML = '<span style="color:' + colors[bi] + '">\u25CF</span> ' + (labels[block] || block);
       item.dataset.block = block;
       item.addEventListener('click', function() {
         if (soloMode === block) {

@@ -1,0 +1,11 @@
+[Unit]
+Description=Run gwmsmon-why-idle every 30 minutes
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=30min
+RandomizedDelaySec=60
+Unit=gwmsmon-why-idle.service
+
+[Install]
+WantedBy=timers.target

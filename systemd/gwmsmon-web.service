@@ -16,13 +16,31 @@ RestartSec=5
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=gwmsmon-web
+# Sandbox (audit 2026-12-05): the account has sudo and a login, so no
+# service may write its home (SSH keys, login scripts, the Python
+# packages in ~/.local) or read the EOS keytab (only its kinit cron job
+# needs it); the rest of the system is read-only
+ProtectSystem=strict
+InaccessiblePaths=/var/lib/gwmsmon/.ssh /etc/gwmsmon-eos.keytab
 PrivateTmp=yes
 ProtectHome=yes
 NoNewPrivileges=yes
+CapabilityBoundingSet=
 ProtectClock=yes
 ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+PrivateDevices=yes
+# matplotlib's cache, out of the home
+CacheDirectory=gwmsmon-web
+Environment=MPLCONFIGDIR=/var/cache/gwmsmon-web
 
 [Install]
 WantedBy=multi-user.target

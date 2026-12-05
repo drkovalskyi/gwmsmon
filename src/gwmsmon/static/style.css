@@ -431,3 +431,21 @@ tbody tr.window-active td:first-child::before {
   border-color: var(--nav-bg);
   color: #fff;
 }
+
+/* Why idle: the overview's high-priority idle tab, the request page */
+.section-note { font-size: 12px; color: var(--text-muted); margin: 8px 0; max-width: 1100px; }
+.muted { color: var(--text-muted); }
+.why-config { margin: 16px 0 24px; }
+.why-config h3 { font-size: 14px; margin: 8px 0; }
+.why-config h4 { font-size: 12px; margin: 4px 0; color: var(--text-th); }
+.why-grid { display: flex; flex-wrap: wrap; gap: 24px; margin-bottom: 8px; }
+.why-facts td:first-child { font-weight: 600; color: var(--text-th); white-space: nowrap; }
+.why-facts td { vertical-align: top; }
+.why-reason { margin: 6px 0 10px; padding: 6px 10px; background: var(--bg-card); border-left: 3px solid var(--text-warn); border-radius: 3px; max-width: 1100px; font-size: 13px; }
+.why-details > summary h2 { font-size: 14px; }
+.reason-details { margin: 2px 0 0; padding-left: 16px; font-size: 12px; }
+.reason-details li { margin: 1px 0; }
+.reason-cell { min-width: 280px; max-width: 520px; }
+.hide-details .reason-details { display: none; }
+.table-tools { display: flex; gap: 16px; align-items: center; margin-top: 12px; }
+.table-tools .toggle { font-size: 12px; user-select: none; cursor: pointer; }

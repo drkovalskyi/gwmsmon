@@ -15,12 +15,13 @@ server that only offers tools needs little of the protocol.
 import argparse
 import json
 import logging
+import math
 import os
 import re
 import threading
 import time
 from datetime import datetime, timezone
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from flask import Flask, Response, request
 
@@ -36,9 +37,58 @@ BASE_URL = "https://cms-gwmsmon.cern.ch"
 STALE_SECONDS = 3600
 HISTORY_POINTS = 96      # histories are resampled to about this many points
 MAX_HOURS = 30 * 24      # series keep hourly points for 30 days
-SITES_LISTED = 20        # held_back lists a request's sites up to this many
+SITES_LISTED = 20        # waiting lists a request's sites up to this many
 TOP = 20                 # site: requests listed by running and by idle
 CONFIGS_LISTED = 30      # workflow: job configurations listed
+FIT_SITES_LISTED = 15    # why_idle: sites with fitting slots listed
+WHY_IDLE_STALE = 5400    # why_idle is worked out every 30 minutes
+SITE_FILE_STALE = 600    # a site's _sites file older than totals.json by
+                         # more: the collector stopped writing it (no jobs)
+MAX_BATCH = 10           # JSON-RPC messages in one POST (2025-03-26 batches)
+CONCURRENT_CALLS = 4     # tool calls at a time; more wait, then are refused
+BUSY_WAIT = 10
+# Browsers send Origin; MCP clients like the gateway do not. Pages from
+# elsewhere may not use the server (DNS rebinding, drive-by requests).
+ALLOWED_ORIGIN_HOSTS = ("cms-gwmsmon.cern.ch", "vocms860.cern.ch",
+                        "localhost", "127.0.0.1")
+
+# The reason for idle jobs: gwmsmon's reading of the facts, by these
+# rules (_reason), first that applies
+JUST_SUBMITTED_HOURS = 1     # idle for less: just submitted
+# Free fitting slots that could take this share of its idle jobs, and at
+# least so many: they should have started. Fewer is churn: slots free at
+# the snapshot, taken at the next match, by any of the requests that fit.
+FREE_SHARE, FREE_MIN = 0.1, 20
+RESTRICTED_SHARE = 0.5       # fewer pilots at its sites could take it: restricted
+SCHEDD_LIMIT_SHARE = 0.95    # of MaxJobsRunning: at its limit
+SCHEDD_BUSY = 0.95           # RecentDaemonCoreDutyCycle: busy
+SCHEDD_TRANSFER = 100        # jobs waiting to send input: transfers hold starts
+PILOTS_QUEUED_SHARE, PILOTS_QUEUED_MIN = 0.2, 100  # queued of running pilots
+HOLDERS = (("this_request_production", "this request"),
+           ("same_priority_others_production", "same priority"),
+           ("higher_priority_production", "higher priority"),
+           ("lower_priority_production", "lower priority"),
+           ("special_jobs_production", "special jobs"),
+           ("analysis", "analysis"), ("tier0", "Tier-0"))
+REASON_RULES = (
+    "reason is gwmsmon's reading of the facts beside it, by fixed rules, "
+    "the first that applies, for the largest configuration of the idle "
+    "main jobs: just_submitted (idle under 1 hour); no_slots_at_sites (no "
+    "slots gwmsmon can see at any of its sites); no_pilot_fits (no pilot "
+    "there could ever take it); free_slots_schedd (free slots fit, for 10% "
+    "of its idle jobs and 20, and one of its schedds is at 95% of its running-"
+    "job limit, busy at a 95% duty cycle, or has 100 jobs waiting to send "
+    "input); free_slots_not_matched (free slots fit, no schedd at a limit: "
+    "not matched yet); refused_by_matching (no slot fits now, and some that "
+    "pass the attribute checks are refused by the pilot's START or the "
+    "job's Requirements); no_slot_fits_now (pilots could take it once "
+    "free, no slot fits now); fitting_slots_full (otherwise). details add: "
+    "what runs at the sites with fitting slots (all of each site, not only "
+    "the fitting slots); restricted (under half the "
+    "pilots at its sites could take it); pilots queued at its sites "
+    "(factories' idle pilots at 20% of running and 100); sites not "
+    "visible. not_analysed when why_idle does not cover it. A reason is "
+    "given only for requests with idle main jobs.")
 SPECIAL_KINDS = {1: "Cleanup", 2: "LogCollect", 4: "Merge"}
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -49,7 +99,10 @@ INSTRUCTIONS = (
     "jobs (Merge, Cleanup, LogCollect) go ahead of every main job by "
     "design and are kept apart. Cores are CPU cores. Every answer "
     "carries data_as_of: data more than an hour old means gwmsmon "
-    "stopped collecting; treat it as unknown, not as all-clear. Work "
+    "stopped collecting; treat it as unknown, not as all-clear. A reason "
+    "for idle jobs is gwmsmon's reading by fixed rules, given with the "
+    "rule that decided it and every fact it read: judge from the facts, "
+    "not from the label alone. Work "
     "the agents have not injected into the pool yet is not here "
     "(WMStats has it).")
 
@@ -59,40 +112,73 @@ class ToolError(Exception):
 
 
 class Files:
-    """prodview's files. The shared ones are parsed once per change."""
+    """prodview's files, and a few of other views' (schedds in poolview,
+    pilots in factoryview). The shared ones are parsed once per change."""
 
-    def __init__(self, basedir):
+    def __init__(self, basedir, views=None):
         self.basedir = basedir
+        self.views = views or {}
         self._cache = {}
+        self._loading = {}
         self._index = None
         self._lock = threading.Lock()
 
     def load(self, *parts, required=True, cache=False):
-        path = os.path.join(self.basedir, *parts)
+        return self._read(os.path.join(self.basedir, *parts), parts,
+                          required, cache)
+
+    def view(self, view, *parts):
+        """Another view's file, or None."""
+        if view not in self.views:
+            return None
+        return self._read(os.path.join(self.views[view], *parts), parts,
+                          False, True)
+
+    def _read(self, path, parts, required, cache):
         try:
             st = os.stat(path)
-        except FileNotFoundError:
-            if required:
-                raise ToolError(
-                    f"gwmsmon's data is not available ({'/'.join(parts)} "
-                    "is missing): treat this as unknown") from None
-            return None
+        except OSError:   # missing, or not a file name at all
+            return self._unavailable(parts, required)
         key = (st.st_mtime_ns, st.st_size)
-        if cache:
+        if not cache:
+            return self._parse(path, parts, required)
+        with self._lock:
+            hit = self._cache.get(path)
+            loading = self._loading.setdefault(path, threading.Lock())
+        if hit and hit[0] == key:
+            return hit[1]
+        # One parse per change, not one per waiting thread: poolview's
+        # summary is 31 MB, 110 MB parsed
+        with loading:
             with self._lock:
                 hit = self._cache.get(path)
             if hit and hit[0] == key:
                 return hit[1]
-        with open(path) as f:
-            data = json.load(f)
-        if cache:
-            with self._lock:
-                self._cache[path] = (key, data)
-        return data
+            data = self._parse(path, parts, required)
+            if data is not None:
+                with self._lock:
+                    self._cache[path] = (key, data)
+            return data
 
-    def series(self, entity):
+    def _parse(self, path, parts, required):
+        try:
+            with open(path) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return self._unavailable(parts, required)
+
+    @staticmethod
+    def _unavailable(parts, required):
+        if required:
+            raise ToolError(
+                f"gwmsmon's data is not available ({'/'.join(parts)} is "
+                "missing or unreadable): treat this as unknown") from None
+        return None
+
+    def series(self, entity, cache=False):
         safe = entity.replace("/", "_").replace(":", "_")
-        data = self.load("timeseries", safe + ".json", required=False)
+        data = self.load("timeseries", safe + ".json", required=False,
+                         cache=cache)
         return (data or {}).get("series", {})
 
     def requests(self):
@@ -215,6 +301,12 @@ def _resample(samples, now, hours):
     return step, grid, out
 
 
+def _last(series, key):
+    """A series' latest value: a key that went silent ends on 0."""
+    pts = series.get(key)
+    return pts["v"][-1] if pts and pts["v"] else 0
+
+
 def _main_cores(v):
     """Main jobs' running and idle cores in a request series sample."""
     return (max(0, v.get("CpusInUse", 0) - v.get("SpecialCpusInUse", 0)),
@@ -225,10 +317,10 @@ _REQUEST_KEYS = ("CpusInUse", "CpusPending", "SpecialCpusInUse",
                  "SpecialCpusPending")
 
 
-def _held_since(samples, share, now):
-    """Start of the stretch up to now in which main jobs were held back
-    (idle, with running cores at most share of running plus idle), and
-    whether it reaches back to the series' first sample."""
+def _waiting_since(samples, share, now):
+    """Start of the stretch up to now in which main jobs waited (idle,
+    with running cores at most share of running plus idle), and whether
+    it reaches back to the series' first sample."""
     since = None
     for t, v in reversed(samples):
         if t > now:
@@ -237,29 +329,14 @@ def _held_since(samples, share, now):
         if not (idle > 0 and run <= share * (run + idle)):
             break
         since = t
-    if since is None:
-        return now, False
+    if since is None:   # no series, or not waiting at its last sample
+        return None, False
     return since, since == samples[0][0]
 
 
 def _site_main_prio(site_prios, site):
     return {int(p): c for p, c in site_prios.get(site, {}).get(
         "main", {}).items()}
-
-
-def _lower_priority(site_prios, sites, priority):
-    """Running cores of main jobs below priority at sites."""
-    by_site, by_prio = {}, {}
-    for s in sites:
-        for p, cores in _site_main_prio(site_prios, s).items():
-            if p < priority and cores:
-                by_site[s] = by_site.get(s, 0) + cores
-                by_prio[p] = by_prio.get(p, 0) + cores
-    return by_site, by_prio
-
-
-def _top(d, n=10):
-    return dict(sorted(d.items(), key=lambda kv: -kv[1])[:n])
 
 
 def _by_prio(d):
@@ -282,9 +359,189 @@ def _site_prios(files, notes):
     data = files.load("site_priorities.json", required=False, cache=True)
     if data is None:
         notes.append("gwmsmon does not record running cores by priority "
-                     "at each site yet: lower-priority cores not given.")
+                     "at each site yet: cores by priority not given.")
         return None
     return data.get("sites", {})
+
+
+def _own_main_cores(detail):
+    """A request's main jobs' running cores at each site, by JobPrio: a
+    request can have main jobs at two priorities."""
+    out = {}
+    for _name, st in _subtasks((detail or {}).get("subtasks", {})):
+        prio = st.get("_priority", {}).get("_min", 0)
+        if prio >= SPECIAL_JOB_PRIO:
+            continue
+        for site, c in _subtasks(st):
+            if site != "Summary" and c.get("CpusInUse"):
+                by = out.setdefault(site, {})
+                by[int(prio)] = by.get(int(prio), 0) + c["CpusInUse"]
+    return out
+
+
+def _schedds_state(files, names):
+    """What could keep its schedds from starting jobs (poolview)."""
+    ads = (files.view("poolview", "summary.json") or {}).get("schedds", {})
+    out = {}
+    for name in names:
+        a = ads.get(name)
+        if a:
+            out[name] = {
+                "running_jobs": a.get("TotalRunningJobs") or 0,
+                "max_jobs_running": a.get("MaxJobsRunning") or 0,
+                "duty_cycle": round(a.get("RecentDaemonCoreDutyCycle") or 0,
+                                    3),
+                "waiting_to_send_input": a.get(
+                    "TransferQueueNumWaitingToUpload") or 0}
+    return out
+
+
+def _pilots(files, sites):
+    """The factories' pilots at the sites (factoryview): queued is idle."""
+    fsites = (files.view("factoryview", "totals.json") or {}).get("sites", {})
+    if not fsites:
+        return None
+    out = {"running": 0, "queued": 0, "held": 0}
+    for s in sites:
+        f = fsites.get(s, {})
+        out["running"] += f.get("Running") or 0
+        out["queued"] += f.get("Idle") or 0
+        out["held"] += f.get("Held") or 0
+    return out
+
+
+REASON_TITLES = {
+    "just_submitted": "Just submitted",
+    "no_slots_at_sites": "No slots at its sites",
+    "no_pilot_fits": "No pilot fits",
+    "free_slots_schedd": "Free slots fit, schedd holds jobs back",
+    "free_slots_not_matched": "Free slots fit, not matched yet",
+    "refused_by_matching": "Refused by HTCondor's matching",
+    "no_slot_fits_now": "No slot fits now",
+    "fitting_slots_full": "Fitting slots full",
+    "not_analysed": "Not analysed",
+}
+
+
+def _done(code, summary, rule, details=()):
+    """A reason: its title, a summary that does not repeat it, the rule
+    that decided it with the numbers, and one point per detail."""
+    return {"code": code, "title": REASON_TITLES[code], "summary": summary,
+            "rule": rule, "details": list(details)}
+
+
+def _reason(c, idle_hours):
+    """gwmsmon's reading of one configuration's facts (REASON_RULES)."""
+    if idle_hours is not None and idle_hours < JUST_SUBMITTED_HOURS:
+        return _done("just_submitted",
+                     f"Idle for {idle_hours * 60:.0f} minutes",
+                     f"idle for {idle_hours:.2f} h < {JUST_SUBMITTED_HOURS} h")
+    nv = c.get("sites_not_visible") or []
+    not_visible = ([f"Slots not visible to gwmsmon: {', '.join(nv)} "
+                    "(production runs there, in a pool gwmsmon cannot read)"]
+                   if nv else [])
+    if not c.get("pilots_at_sites"):
+        return _done("no_slots_at_sites",
+                     "None of its sites has slots gwmsmon can see",
+                     "pilots_at_sites == 0", not_visible)
+    most = c.get("rules_out_most")
+    if not c.get("pilots_could_fit"):
+        return _done("no_pilot_fits",
+                     "No pilot at its sites could take it"
+                     + (f": {most['requirement']} rules out "
+                        f"{most['pilots']:,} of {c['pilots_at_sites']:,}"
+                        if most else ""),
+                     f"pilots_could_fit == 0 of pilots_at_sites "
+                     f"{c['pilots_at_sites']}", not_visible)
+    q = []
+    share = c["pilots_could_fit"] / c["pilots_at_sites"]
+    if share < RESTRICTED_SHARE and most:
+        q.append(f"Restricted: {share:.0%} of the pilots at its sites could "
+                 f"take it ({most['requirement']} rules out "
+                 f"{most['pilots']:,})")
+    p = c.get("pilots_at_its_sites")
+    if p and p["queued"] >= max(PILOTS_QUEUED_MIN,
+                                PILOTS_QUEUED_SHARE * p["running"]):
+        q.append(f"Pilots queued at its sites: {p['queued']:,} waiting, "
+                 f"{p['running']:,} running")
+    q += not_visible
+    free, fit = c.get("slots_fit_free") or 0, c.get("slots_fit") or 0
+    idle = c.get("idle_jobs") or 0
+    refused = c.get("rejected_by_matching") or 0
+    if not fit:
+        if refused:
+            return _done(
+                "refused_by_matching",
+                f"No slot fits now: {refused:,} slots pass the attribute "
+                "checks, and the pilot's START or the job's Requirements "
+                "refuse it on every one",
+                f"slots_fit == 0, rejected_by_matching {refused} > 0", q)
+        return _done("no_slot_fits_now",
+                     f"{c['pilots_could_fit']:,} pilots could take it once "
+                     "free, but no slot fits it now",
+                     "slots_fit == 0, pilots_could_fit > 0", q)
+    need = max(FREE_MIN, FREE_SHARE * idle)
+    cmp_ = (f"slots_fit_free {free} {'>=' if free >= need else '<'} "
+            f"max({FREE_MIN}, {FREE_SHARE:.0%} of idle_jobs {idle})")
+    if free >= need:
+        problems = []
+        for name, st in (c.get("schedds_state") or {}).items():
+            if st["max_jobs_running"] and st["running_jobs"] >= \
+                    SCHEDD_LIMIT_SHARE * st["max_jobs_running"]:
+                problems.append(f"{name} at its running-job limit "
+                                f"({st['running_jobs']:,} of "
+                                f"{st['max_jobs_running']:,})")
+            if st["duty_cycle"] >= SCHEDD_BUSY:
+                problems.append(f"{name} busy (duty cycle "
+                                f"{st['duty_cycle']:.0%})")
+            if st["waiting_to_send_input"] >= SCHEDD_TRANSFER:
+                problems.append(f"{name}: {st['waiting_to_send_input']:,} "
+                                "jobs waiting to send input")
+        limits = (f"schedd: running >= {SCHEDD_LIMIT_SHARE:.0%} of "
+                  f"max_jobs_running, duty_cycle >= {SCHEDD_BUSY:.0%}, or "
+                  f"waiting_to_send_input >= {SCHEDD_TRANSFER}")
+        if problems:
+            return _done("free_slots_schedd",
+                         f"{free:,} free slots fit, but its schedds hold "
+                         "jobs back", f"{cmp_}; {limits}: met", problems + q)
+        unknown = [n for n in (c.get("schedds") or [])
+                   if n not in (c.get("schedds_state") or {})]
+        if unknown:
+            q.insert(0, f"State unknown for schedds {', '.join(unknown)}")
+        return _done("free_slots_not_matched",
+                     f"{free:,} free slots fit, and no schedd with a known "
+                     "state is at its limits" if unknown else
+                     f"{free:,} free slots fit, and its schedds are not at "
+                     "their limits",
+                     f"{cmp_}; {limits}: none met"
+                     + (f"; unknown: {', '.join(unknown)}" if unknown else ""),
+                     q)
+    run = c.get("cores_running_at_fitting_sites") or {}
+    total = sum(run.get(k, 0) for k, _ in HOLDERS)
+    held = sorted(((run[k], label) for k, label in HOLDERS if run.get(k)),
+                  reverse=True)
+    if total:   # what runs at those sites, not only on the fitting slots
+        q.insert(0, "Running at the sites with fitting slots: "
+                 + ", ".join(f"{label} {v / total:.0%}"
+                             for v, label in held[:4]))
+    return _done("fitting_slots_full",
+                 f"{free:,} of {fit:,} fitting slots free", cmp_, q)
+
+
+def _not_analysed(data, priority, name=None):
+    floor = (data or {}).get("min_priority")
+    skipped = ((data or {}).get("skipped") or {}).get(name)
+    if data is None:
+        why = "why_idle is not available"
+    elif floor is not None and priority < floor:
+        why = f"why_idle covers requests at or above {floor:,}"
+    elif skipped:
+        why = f"the last why_idle run could not read it: {skipped}"
+    else:
+        why = ("its idle jobs could not be read in the last why_idle run, "
+               "or had started")
+    return _done("not_analysed", why[0].upper() + why[1:],
+                 "no why_idle for the request")
 
 
 def _check_name(value, what):
@@ -294,8 +551,8 @@ def _check_name(value, what):
 
 # --- Tools ---
 
-def held_back(files, base, min_priority=110000, max_running_share=0.05,
-              min_hours=0.0, limit=30):
+def waiting(files, base, min_priority=110000, max_running_share=0.05,
+            min_hours=0.0, limit=30):
     totals, index = files.requests()
     now = totals.get("updated", 0)
     notes = []
@@ -308,33 +565,59 @@ def held_back(files, base, min_priority=110000, max_running_share=0.05,
                 or run > max_running_share * (run + idle)):
             continue
         samples = _samples(files.series("request:" + name), _REQUEST_KEYS)
-        since, at_start = _held_since(samples, max_running_share, now)
-        if (now - since) / 3600 < min_hours:
+        since, at_start = _waiting_since(samples, max_running_share, now)
+        if ((now - since) / 3600 if since else 0) < min_hours:
             continue
         found.append((name, r, since, at_start))
     found.sort(key=lambda f: -f[1]["main"]["CpusPending"])
 
-    site_prios = _site_prios(files, notes) if found else None
+    why_data = files.load("why_idle.json", required=False, cache=True)
     listed = []
-    for name, r, since, at_start in found[:limit]:
+    by_reason = {}
+    for i, (name, r, since, at_start) in enumerate(found):
+        detail = files.load(name, "detail.json", required=False)
+        samples = _samples(files.series("request:" + name), _REQUEST_KEYS)
+        idle_since, _ = _waiting_since(samples, 1.0, now)
+        why = _why_idle(files, name, r["priority"], _own_main_cores(detail),
+                        notes, idle_hours=((now - idle_since) / 3600
+                                           if idle_since else None),
+                        legend=False)
+        reason = (why or {}).get("reason") or _not_analysed(
+            why_data, r["priority"], name)
+        b = by_reason.setdefault(reason["code"], {"requests": 0,
+                                                  "idle_cores": 0})
+        b["requests"] += 1
+        b["idle_cores"] += r["main"]["CpusPending"]
+        if i >= limit:
+            continue
         item = {"request": name, "priority": r["priority"]}
         item.update(_counts(r["main"]))
-        item["held_back_since"] = _iso(since)
-        item["held_back_hours"] = round((now - since) / 3600, 1)
+        item["waiting_since"] = _iso(since) if since else None
+        item["waiting_hours"] = (round((now - since) / 3600, 1)
+                                 if since else None)
         if at_start:
-            item["held_back_since_series_start"] = True
-        sites = sorted(_idle_sites(files.load(name, "detail.json",
-                                              required=False)))
+            item["waiting_since_series_start"] = True
+        item["idle_since"] = _iso(idle_since) if idle_since else None
+        item["reason"] = reason
+        if why and why["configurations"]:
+            c = max(why["configurations"], key=lambda c: c["idle_jobs"] or 0)
+            # the facts the reason reads, for the largest configuration;
+            # workflow(name) has every configuration
+            item["why_idle"] = {k: c.get(k) for k in (
+                "cores", "memory_mb", "disk_kb", "walltime_min", "idle_jobs",
+                "slots_fit", "slots_fit_free", "pilots_could_fit",
+                "pilots_at_sites", "pilots_ruled_out", "rules_out_most",
+                "rejected_by_matching", "unchecked",
+                "cores_running_at_fitting_sites", "schedds_state",
+                "pilots_at_its_sites", "sites_without_slots",
+                "sites_not_visible")}
+            item["why_idle"]["configurations"] = len(why["configurations"])
+            item["why_idle"]["as_of"] = why["as_of"]
+            item["why_idle"]["age_seconds"] = why["age_seconds"]
+        sites = sorted(_idle_sites(detail))
         item["n_sites"] = len(sites)
         if len(sites) <= SITES_LISTED:
             item["sites"] = sites
-        if site_prios is not None:
-            by_site, by_prio = _lower_priority(site_prios, sites,
-                                               r["priority"])
-            item["lower_priority_running_cores"] = sum(by_site.values())
-            item["lower_priority_running_cores_by_site"] = _top(by_site)
-            item["lower_priority_running_cores_by_priority"] = \
-                _by_prio(by_prio)
         sp = r["special"]
         if sp["CpusInUse"] or sp["CpusPending"]:
             item["special_jobs"] = {"running_cores": sp["CpusInUse"],
@@ -345,12 +628,18 @@ def held_back(files, base, min_priority=110000, max_running_share=0.05,
     out["criteria"] = {"min_priority": min_priority,
                        "max_running_share": max_running_share,
                        "min_hours": min_hours}
-    out["held_back_requests"] = len(found)
-    out["held_back_idle_cores"] = sum(f[1]["main"]["CpusPending"]
-                                      for f in found)
-    out["held_back_idle_jobs"] = sum(f[1]["main"]["MatchingIdle"]
-                                     for f in found)
+    out["waiting_requests"] = len(found)
+    out["waiting_idle_cores"] = sum(f[1]["main"]["CpusPending"]
+                                    for f in found)
+    out["waiting_idle_jobs"] = sum(f[1]["main"]["MatchingIdle"]
+                                   for f in found)
     out["production"] = _counts(totals.get("totals", {}))
+    if why_data:
+        out["why_idle_as_of"] = _iso(why_data.get("updated", 0))
+        out["why_idle_age_seconds"] = max(
+            0, int(time.time() - why_data.get("updated", 0)))
+    out["by_reason"] = dict(sorted(by_reason.items(),
+                                   key=lambda kv: -kv[1]["idle_cores"]))
     out["requests"] = listed
     if len(found) > limit:
         out["truncated"] = (
@@ -360,8 +649,124 @@ def held_back(files, base, min_priority=110000, max_running_share=0.05,
     if any("sites" not in i for i in listed):
         notes.append(f"Requests with more than {SITES_LISTED} sites list "
                      "only n_sites: workflow(name) gives them all.")
-    out["notes"] = notes
+    notes.append("Why a request's idle jobs do not start: workflow(name), "
+                 "its why_idle.")
+    notes.append(REASON_RULES)
+    out["notes"] = list(dict.fromkeys(notes))   # once each
     return out
+
+
+def _why_idle(files, name, prio, own_cores, notes, idle_hours=None,
+              legend=True):
+    """The why_idle job's answer for a request (gwmsmon.why_idle), with
+    the production cores running at the sites that have fitting slots,
+    by priority against the request's, its schedds' state, the pilots
+    queued at its sites, and the reason (_reason)."""
+    data = files.load("why_idle.json", required=False, cache=True)
+    if data is None:
+        notes.append("why_idle is not available yet.")
+        return None
+    asof = data.get("updated", 0)
+    r = data.get("requests", {}).get(name)
+    if r is None:
+        if legend:
+            notes.append(
+                "why_idle is worked out every 30 minutes for the requests at "
+                f"or above {data.get('min_priority', 110000)} with idle main "
+                f"jobs; this one was not among them at {_iso(asof)}.")
+        return None
+    age = max(0, int(time.time() - asof))
+    if age > WHY_IDLE_STALE:
+        notes.append(f"why_idle is {age / 3600:.1f} hours old: its job may "
+                     "have stopped. Treat it as unknown.")
+    site_prios = _site_prios(files, notes)
+    configs = []
+    for c in r.get("configurations", []):
+        # numbers 0, lists and maps empty when missing: one bad field
+        # must not fail the call (and the overview with it)
+        item = {k: c.get(k) for k in ("subtask", "job")}
+        item.update({k: c.get(k) or 0 for k in (
+            "cores", "memory_mb", "disk_kb", "walltime_min", "idle_jobs",
+            "running_jobs", "slots_at_sites", "rejected_by_matching",
+            "slots_fit", "slots_fit_free", "pilots_at_sites",
+            "pilots_could_fit")})
+        item.update({k: c.get(k) or [] for k in (
+            "sites", "schedds", "sites_without_slots", "sites_not_visible")})
+        item.update({k: c.get(k) or {} for k in (
+            "ruled_out_at_sites", "pilots_ruled_out")})
+        if c.get("unchecked"):
+            item["unchecked"] = c["unchecked"]
+        # what rules pilots out for good, not slots busy with other jobs
+        ruled = c.get("pilots_ruled_out") or {}
+        most = max(ruled, key=ruled.get) if ruled else None
+        item["rules_out_most"] = ({"requirement": most, "pilots": ruled[most]}
+                                  if most and ruled[most] else None)
+        fit = list((c.get("fit_by_site") or {}).items())
+        item["fit_by_site"] = {s: {"slots": f[0], "free": f[1]}
+                               for s, f in fit[:FIT_SITES_LISTED]}
+        if len(fit) > FIT_SITES_LISTED:
+            item["fit_sites_not_listed"] = len(fit) - FIT_SITES_LISTED
+        if site_prios is not None:
+            run = dict.fromkeys(("higher_priority", "same_priority_others",
+                                 "this_request", "lower_priority",
+                                 "special_jobs"), 0)
+            for s, _f in fit:
+                own = own_cores.get(s, {})
+                for p, cores in _site_main_prio(site_prios, s).items():
+                    mine = min(own.get(p, 0), cores)   # its own, at any prio
+                    run["this_request"] += mine
+                    cores -= mine
+                    if p > prio:
+                        run["higher_priority"] += cores
+                    elif p < prio:
+                        run["lower_priority"] += cores
+                    else:
+                        run["same_priority_others"] += cores
+                run["special_jobs"] += site_prios.get(s, {}).get("special", 0)
+            ana = t0 = 0
+            for s, _f in fit:
+                series = files.series("site:" + s, cache=True)
+                ana += _last(series, "CpusAna")
+                t0 += _last(series, "CpusTier0")
+            item["cores_running_at_fitting_sites"] = {
+                **{k + "_production": v for k, v in run.items()},
+                "analysis": ana, "tier0": t0}
+        item["schedds_state"] = _schedds_state(files, item["schedds"])
+        item["pilots_at_its_sites"] = _pilots(files, item["sites"])
+        item["reason"] = _reason(item, idle_hours)
+        configs.append(item)
+    if not legend:
+        configs_reason = max(configs, key=lambda c: c["idle_jobs"] or 0) \
+            if configs else None
+        return {"as_of": _iso(asof), "age_seconds": age,
+                "configurations": configs,
+                "reason": configs_reason["reason"] if configs_reason else None}
+    notes.append(
+        "why_idle, for each configuration of the idle main jobs, from one "
+        "of its idle jobs matched against the slots gwmsmon can read: "
+        "slots_fit, the slots HTCondor would match now (the job's "
+        "Requirements and the pilot's START), slots_fit_free the unclaimed "
+        "ones; ruled_out_at_sites, among the slots at its sites as they are "
+        "now, how many each requirement rules out (a slot can fail "
+        "several; dynamic slots busy with jobs of another size fail cores); "
+        "pilots_ruled_out, among the pilots at its sites, how many each "
+        "requirement rules out whatever runs on them (total cores, memory "
+        "and disk, wall time before the pilot ends), and rules_out_most the "
+        "largest of these; pilots_could_fit, the pilots that could take it "
+        "once free; rejected_by_matching, slots that pass the checks but "
+        "that HTCondor's matching refuses (the pilot's START, for pilots "
+        "reserved to a group, or the job's own Requirements); "
+        "sites_not_visible, sites where production runs but whose slots "
+        "gwmsmon cannot read (HEPCloud's); cores_running_at_fitting_sites, "
+        "what runs at the sites with fitting slots (all of each site, not "
+        "only the fitting slots), production by priority against this "
+        "request's.")
+    notes.append(REASON_RULES)
+    largest = max(configs, key=lambda c: c["idle_jobs"] or 0) \
+        if configs else None
+    return {"as_of": _iso(asof), "age_seconds": age,
+            "configurations": configs,
+            "reason": largest["reason"] if largest else None}
 
 
 def workflow(files, base, name, hours=24):
@@ -392,7 +797,6 @@ def workflow(files, base, name, hours=24):
     subtasks, configs, sites = [], {}, {}
     prefix = "/" + name + "/"
     completions = totals.get("workflows", {}).get(name, {})
-    site_prios = _site_prios(files, notes) if tree else None
     for st_name, st in _subtasks(tree):
         job_prio = st.get("_priority", {}).get("_min", 0)
         if not prio and job_prio:
@@ -456,10 +860,6 @@ def workflow(files, base, name, hours=24):
                 "idle_cores_that_may_run_here": m["CpusPending"]}
         if s["only_here"]:
             item["idle_jobs_only_here"] = s["only_here"]
-        if site_prios is not None:
-            item["lower_priority_running_cores"] = sum(
-                c for p, c in _site_main_prio(site_prios, site).items()
-                if p < prio)
         if sp["CpusInUse"] or sp["CpusPending"]:
             item["special_running_cores"] = sp["CpusInUse"]
             item["special_idle_cores"] = sp["CpusPending"]
@@ -487,15 +887,35 @@ def workflow(files, base, name, hours=24):
         notes.append("request_info is from the first job gwmsmon saw, "
                      "possibly a special job; job_configurations are per "
                      "subtask.")
+    idle_since, _ = _waiting_since(
+        _samples(files.series("request:" + name), _REQUEST_KEYS), 1.0, now)
+    out["idle_since"] = _iso(idle_since) if idle_since else None
+    # why_idle and a reason only while main jobs are idle: the job's
+    # snapshot can be 30 minutes older than the jobs that since started
+    idle_now = in_queue and r["main"]["MatchingIdle"]
+    why = _why_idle(files, name, prio, _own_main_cores(detail), notes,
+                    idle_hours=((now - idle_since) / 3600
+                                if idle_since else None)) \
+        if idle_now else None
+    if why:
+        out["reason"] = why["reason"]
+    elif idle_now:
+        out["reason"] = _not_analysed(
+            files.load("why_idle.json", required=False, cache=True), prio,
+            name)
+    elif in_queue:
+        notes.append("No idle main jobs now: no why_idle, no reason.")
     # Site lists are long and shared by many configurations: each is
     # given once, and configurations name it
     site_lists = {}
-    for cfg in configs[:CONFIGS_LISTED]:
-        key = ",".join(cfg["sites"])
+    for cfg in configs[:CONFIGS_LISTED] + (why["configurations"]
+                                           if why else []):
+        key = ",".join(cfg["sites"] or [])
         if key not in site_lists:
             site_lists[key] = f"S{len(site_lists) + 1}"
         cfg["sites"] = site_lists[key]
     out["job_configurations"] = configs[:CONFIGS_LISTED]
+    out["why_idle"] = why
     out["site_lists"] = {name: [x for x in key.split(",") if x]
                          for key, name in site_lists.items()}
     if len(configs) > CONFIGS_LISTED:
@@ -531,12 +951,15 @@ def site(files, base, site):
     out = _freshness(now, notes)
     summary = files.load("site_summary.json", cache=True).get(site)
     site_prios = _site_prios(files, notes)
-    reqs = (files.load("_sites", site + ".json", required=False)
-            or {}).get("requests", {})
-    if summary is None and not reqs and site not in (site_prios or {}):
+    if summary is None and site not in (site_prios or {}):
         raise ToolError(
             f"no production jobs run at or wait for {site!r} now (site "
             "names look like T2_CH_CERN)")
+    # The collector writes a site's file only while it has jobs: an older
+    # one is a site that went quiet, not its requests now
+    sf = files.load("_sites", site + ".json", required=False) or {}
+    reqs = (sf.get("requests", {})
+            if sf.get("updated", 0) >= now - SITE_FILE_STALE else {})
     out["site"] = site
     out["url"] = _url(base, "site", site)
     s = summary or {}
@@ -561,12 +984,10 @@ def site(files, base, site):
             blocks["B0"] = blocks.get("B0", 0) + special
         out["running_cores_by_block"] = dict(sorted(blocks.items()))
     series = files.series("site:" + site)
-    cats = {}
-    for key, label in (("CpusProd", "production"), ("CpusAna", "analysis"),
-                       ("CpusTier0", "tier0"), ("CpusOther", "other")):
-        pts = series.get(key)
-        cats[label] = pts["v"][-1] if pts and pts["v"] else 0
-    out["all_running_cores_by_category"] = cats
+    out["all_running_cores_by_category"] = {
+        label: _last(series, key)
+        for key, label in (("CpusProd", "production"), ("CpusAna", "analysis"),
+                           ("CpusTier0", "tier0"), ("CpusOther", "other"))}
 
     def row(req, c, keys):
         r = index.get(req, {})
@@ -651,26 +1072,32 @@ def pool(files, base, hours=24):
 
 _HOURS = {"type": "integer", "minimum": 1, "maximum": MAX_HOURS,
           "default": 24,
-          "description": "History over this many hours; points every 5 "
-                         "minutes for 3.5 days, hourly up to 30 days."}
+          "description": "History over this many hours, as about 96 "
+                         "points, each the value at its time (the series "
+                         "behind has points every 5 minutes for 3.5 days, "
+                         "hourly up to 30 days)."}
 _READ_ONLY = {"readOnlyHint": True, "destructiveHint": False,
               "idempotentHint": True, "openWorldHint": False}
 
 TOOLS = [
     {
-        "name": "held_back",
-        "title": "High-priority work held back",
+        "name": "waiting",
+        "title": "High-priority work waiting",
         "description": (
-            "High-priority production work held back in the CMS global pool "
-            "(priority inversion): requests at or above a priority with "
-            "idle jobs and little or nothing running, since when, the sites "
-            "they may run at, and the cores of lower-priority production "
-            "jobs running at those sites instead. Use for 'is high-priority "
-            "work waiting while lower-priority work runs?', 'which urgent "
-            "workflows are stuck idle?', 'what runs instead of them?'. "
-            "Compares main (processing) jobs only; special jobs (Merge, "
+            "High-priority production work waiting in the CMS global pool: "
+            "requests at or above a priority with idle jobs and little or "
+            "nothing running, their idle and running cores, since when, and "
+            "the sites they may run at, gwmsmon's reason with the rule that "
+            "decided it and the facts it read (slots that fit and free, what "
+            "rules pilots out, who holds the fitting slots, the schedds' "
+            "state, pilots queued at its sites), and idle cores by reason. "
+            "Use for 'which high-priority workflows are waiting?', 'what is "
+            "stuck idle, and why?', 'is there a bottleneck?'. Judge from the "
+            "facts; workflow(name) has every configuration and site, site() "
+            "what runs at a site. Main (processing) jobs only; special jobs "
+            "(Merge, "
             "Cleanup, LogCollect) are kept apart. Largest idle first, with "
-            "totals over all held-back requests to judge the scale."),
+            "totals over all waiting requests."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -681,12 +1108,12 @@ TOOLS = [
                 "max_running_share": {
                     "type": "number", "minimum": 0, "maximum": 1,
                     "default": 0.05,
-                    "description": "Held back: running cores at most this "
+                    "description": "Waiting: running cores at most this "
                                    "share of running plus idle cores."},
                 "min_hours": {
                     "type": "number", "minimum": 0, "maximum": MAX_HOURS,
                     "default": 0,
-                    "description": "Only requests held back at least this "
+                    "description": "Only requests waiting at least this "
                                    "many hours."},
                 "limit": {
                     "type": "integer", "minimum": 1, "maximum": 1000,
@@ -695,7 +1122,7 @@ TOOLS = [
             },
             "additionalProperties": False,
         },
-        "handler": held_back,
+        "handler": waiting,
     },
     {
         "name": "workflow",
@@ -703,14 +1130,20 @@ TOOLS = [
         "description": (
             "One production request (workflow) in the CMS global pool: its "
             "priority, running and idle jobs and cores by subtask and by "
-            "site, the sites its idle jobs may run at and the lower-priority "
-            "cores running there, its job requests (cores, memory, wall "
-            "time, sites) by configuration, each configuration naming its "
-            "site list in site_lists, completions over 24 hours, and "
-            "running and idle cores over the last hours. Use for 'why isn't "
-            "this workflow running?', 'where does it run?', 'what does it "
-            "ask for?', 'since when is it idle?'. Takes the full request "
-            "name, as in WMStats."),
+            "site, its job requests (cores, memory, wall time, sites) by "
+            "configuration, completions over 24 hours, running and idle "
+            "cores over the last hours, and why_idle: for each "
+            "configuration of its idle jobs, how many slots in the pool fit "
+            "it and at which sites, how many are free, which requirement "
+            "rules out the most slots, what runs at the sites that fit, by "
+            "priority against the request's, its schedds' state and the "
+            "pilots queued at its sites; and gwmsmon's reason, with the rule "
+            "that decided it, to check against those facts. Configurations "
+            "name their "
+            "site list in site_lists. Use for 'why isn't this workflow "
+            "running?', 'where could it run?', 'what does it ask for?', "
+            "'since when is it idle?'. Takes the full request name, as in "
+            "WMStats."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -794,8 +1227,9 @@ def _arguments(tool, args):
             if not isinstance(v, str) or not v:
                 raise ToolError(f"{name} must be a non-empty string")
         else:
-            if isinstance(v, bool) or not isinstance(v, (int, float)):
-                raise ToolError(f"{name} must be a number")
+            if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                    or not math.isfinite(v):
+                raise ToolError(f"{name} must be a finite number")
             if p["type"] == "integer":
                 if v != int(v):
                     raise ToolError(f"{name} must be an integer")
@@ -807,7 +1241,23 @@ def _arguments(tool, args):
     return out
 
 
+_CALLS = threading.BoundedSemaphore(CONCURRENT_CALLS)
+
+
 def _call_tool(tool, args, files, base):
+    # A few calls at a time: one costs up to a second of CPU and a few
+    # MB; unbounded, a burst would exhaust the service's memory
+    if not _CALLS.acquire(timeout=BUSY_WAIT):
+        return {"content": [{"type": "text",
+                             "text": "gwmsmon-mcp is busy; retry shortly"}],
+                "isError": True}
+    try:
+        return _run_tool(tool, args, files, base)
+    finally:
+        _CALLS.release()
+
+
+def _run_tool(tool, args, files, base):
     t0 = time.monotonic()
     try:
         result = tool["handler"](files, base, **_arguments(tool, args))
@@ -835,8 +1285,12 @@ def handle(msg, files, base):
     """Answer one JSON-RPC message; None for notifications and responses."""
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
         return _error(None, -32600, "not a JSON-RPC 2.0 message")
-    if "method" not in msg or "id" not in msg:
-        return None  # notifications (initialized, cancelled), responses
+    if "method" not in msg:
+        if "id" in msg and ("result" in msg or "error" in msg):
+            return None   # a response; this server sends no requests
+        return _error(msg.get("id"), -32600, "no method")
+    if "id" not in msg:
+        return None  # notifications (initialized, cancelled)
     mid, method = msg["id"], msg["method"]
     params = msg.get("params") or {}
     if not isinstance(params, dict):
@@ -856,7 +1310,8 @@ def handle(msg, files, base):
     elif method == "tools/list":
         result = {"tools": _TOOL_SPECS}
     elif method == "tools/call":
-        tool = _TOOLS_BY_NAME.get(params.get("name"))
+        name = params.get("name")
+        tool = _TOOLS_BY_NAME.get(name) if isinstance(name, str) else None
         if tool is None:
             return _error(mid, -32602,
                           f"unknown tool {params.get('name')!r}; tools: "
@@ -874,16 +1329,29 @@ def _json(body, status=200):
 
 def create_app(config_path="/etc/gwmsmon.conf"):
     cfg = config.load(config_path)
-    files = Files(cfg.get("prodview", "basedir"))
+    files = Files(cfg.get("prodview", "basedir"),
+                  {v: cfg.get(v, "basedir") for v in ("poolview", "factoryview")})
     base = cfg.get("mcp", "base_url", fallback=BASE_URL).rstrip("/")
     app = Flask(__name__)
     app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
 
-    # No Origin check: the server is reached only through Apache, its
-    # data are public, and without CORS headers a browser page from
-    # another origin cannot read its answers.
+    def reject_constant(name):
+        raise ValueError(f"{name} is not JSON")
+
+    # The MCP spec asks servers to check Origin: a page a CERN user opens
+    # elsewhere must not drive the server through their browser. Clients
+    # like the gateway send no Origin. And JSON only: a browser's simple
+    # (text/plain) POST needs no CORS preflight.
     @app.route("/mcp", methods=["POST"])
     def mcp_post():
+        origin = request.headers.get("Origin")
+        if origin and (urlsplit(origin).hostname or "") not in \
+                ALLOWED_ORIGIN_HOSTS:
+            return _json(_error(None, -32600, f"origin {origin} not allowed"),
+                         403)
+        if request.mimetype != "application/json":
+            return _json(_error(None, -32600,
+                                "Content-Type must be application/json"), 415)
         version = request.headers.get("MCP-Protocol-Version")
         if version and version not in PROTOCOL_VERSIONS:
             return _json(_error(None, -32600,
@@ -891,11 +1359,16 @@ def create_app(config_path="/etc/gwmsmon.conf"):
                                 "supported: " + ", ".join(PROTOCOL_VERSIONS)),
                          400)
         try:
-            msg = json.loads(request.get_data())
-        except ValueError:
+            msg = json.loads(request.get_data(),
+                             parse_constant=reject_constant)
+        except (ValueError, RecursionError):
             return _json(_error(None, -32700, "body is not JSON"), 400)
         if isinstance(msg, list):
-            # JSON-RPC batches, sent by 2025-03-26 clients
+            # JSON-RPC batches, sent by 2025-03-26 clients; a few only
+            if not msg or len(msg) > MAX_BATCH:
+                return _json(_error(None, -32600,
+                                    f"a batch has 1 to {MAX_BATCH} messages"),
+                             400)
             replies = [r for r in (handle(m, files, base) for m in msg)
                        if r is not None]
         else:

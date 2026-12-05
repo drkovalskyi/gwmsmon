@@ -75,6 +75,7 @@
 <div class="tab-bar">
   <button class="tab-btn active" data-tab="tab-overview">Overview</button>
   <button class="tab-btn" data-tab="tab-priority">CPU Priority</button>
+  <button class="tab-btn" data-tab="tab-hpidle">High-Priority Idle</button>
   <button class="tab-btn" data-tab="tab-completion">Completion</button>
 </div>
 
@@ -346,6 +347,83 @@
   </details>
   {% endif %}
 </div>{# end tab-priority #}
+
+<div class="tab-pane" id="tab-hpidle">
+  {% from "_reason.html" import reason_points %}
+  <h2>High-Priority Requests with Idle Jobs</h2>
+  {% if idle_hp %}
+  <p class="section-note">
+    Requests at or above priority
+    {% for p, lbl in [(110000, '110K'), (85000, '85K'), (0, 'any')] %}<a href="?wprio={{ p }}#tab-hpidle" {% if idle_hp.min_priority == p %}style="font-weight:700"{% endif %}>{{ lbl }}</a>{% if not loop.last %} | {% endif %}{% endfor %}
+    with idle main jobs (special jobs apart): {{ idle_hp.n_requests }} requests, {{ idle_hp.idle_cores|fmt }} CPUs pending of production's {{ idle_hp.production.idle_cores|fmt }}.
+    <b>Waiting</b>: {{ idle_hp.n_waiting }} of them run at most 5% of their CPUs. Idle since: idle jobs without a break.
+    The reason is gwmsmon's reading of the why-idle job's figures (every 30 minutes, for requests at or above 85000) for the request's largest configuration, by fixed rules; the request page has every configuration and the facts.
+    {% if idle_hp.why_age is not none %}<br>Slot snapshot {{ (idle_hp.why_age / 60)|round|int }} minutes old{% if idle_hp.why_age > 5400 %} &mdash; <b class="warn">stale: the why-idle job may have stopped, treat the reasons as unknown</b>{% endif %}.{% endif %}
+  </p>
+  {% if idle_hp.by_reason %}
+  <h3 style="margin:12px 0 6px;font-size:13px;color:var(--text-th)">Bottleneck Summary</h3>
+  <table class="data-table compact">
+    <thead><tr><th>Reason</th><th>Requests</th><th>CPUs Pend</th><th>Share</th></tr></thead>
+    <tbody>
+    {% for code, b in idle_hp.by_reason.items() %}
+    <tr><td>{{ reason_titles.get(code, code) }}</td><td style="text-align:right">{{ b.requests }}</td><td style="text-align:right">{{ b.idle_cores|fmt }}</td><td style="text-align:right">{{ (100 * b.idle_cores / idle_hp.idle_cores)|round(1) if idle_hp.idle_cores else 0 }}%</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+  <div class="table-tools">
+    <input type="text" class="table-filter" placeholder="Filter..." data-table="hpidle-table">
+    <label class="toggle"><input type="checkbox" id="hpidle-details-toggle" {% if hpidle_details %}checked{% endif %}> Show details</label>
+  </div>
+  <div class="table-scroll">
+  <table class="data-table sortable {% if not hpidle_details %}hide-details{% endif %}" id="hpidle-table" data-sort-default="3:desc">
+    <thead><tr>
+      <th>Request</th>
+      <th data-sort="num">Priority</th>
+      <th data-sort="num">Idle</th>
+      <th data-sort="num">CPUs Pend</th>
+      <th data-sort="num">CPUs Use</th>
+      <th data-sort="num">Running %</th>
+      <th data-sort="num">Idle Since (h)</th>
+      <th data-sort="num">Waiting (h)</th>
+      <th>Reason</th>
+      <th data-sort="num">Slots Fit</th>
+      <th data-sort="num">Free</th>
+      <th data-sort="num">Pilots Fit</th>
+      <th data-sort="num">Sites</th>
+      <th data-sort="num">Special CPUs</th>
+    </tr></thead>
+    <tbody>
+    {% for r in idle_hp.rows %}
+    {% set w = r.why_idle %}
+    <tr>
+      <td><a href="/{{ view }}/request/{{ r.request|urlencode }}#why-idle">{{ r.request }}</a></td>
+      <td style="text-align:right">{{ r.priority|fmt }}</td>
+      <td style="text-align:right">{{ r.idle_jobs|fmt }}</td>
+      <td style="text-align:right">{{ r.idle_cores|fmt }}</td>
+      <td style="text-align:right">{{ r.running_cores|fmt }}</td>
+      <td style="text-align:right">{{ (100 * r.running_share)|round(1) }}%</td>
+      <td style="text-align:right">{{ r.waiting_hours }}{% if r.waiting_since_series_start %}+{% endif %}</td>
+      <td style="text-align:right" class="{% if r.waiting_hours_5pct is defined %}warn{% endif %}">{% if r.waiting_hours_5pct is defined %}{{ r.waiting_hours_5pct }}{% endif %}</td>
+      <td class="reason-cell"><b>{{ r.reason.title }}</b>{{ reason_points(r.reason) }}</td>
+      {% if w %}
+      <td style="text-align:right">{{ w.slots_fit|fmt }}</td>
+      <td style="text-align:right" class="{% if not w.slots_fit_free %}warn{% endif %}">{{ w.slots_fit_free|fmt }}</td>
+      <td style="text-align:right" title="of {{ w.pilots_at_sites|fmt }} pilots at its sites">{{ w.pilots_could_fit|fmt }}</td>
+      {% else %}
+      <td></td><td></td><td></td>
+      {% endif %}
+      <td style="text-align:right" title="{{ (r.sites or [])|join(', ') }}">{{ r.n_sites }}</td>
+      <td style="text-align:right">{% if r.special_jobs is defined %}{{ r.special_jobs.running_cores|fmt }} / {{ r.special_jobs.idle_cores|fmt }}{% endif %}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% else %}
+  <p class="section-note">Not available: gwmsmon's production data could not be read.</p>
+  {% endif %}
+</div>{# end tab-hpidle #}
 
 <div class="tab-pane" id="tab-completion">
   <div class="graphs-row">

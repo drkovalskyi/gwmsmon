@@ -101,10 +101,23 @@ EC_STATE_FLUSH_SECONDS = 1800
 _shutdown = False
 
 
+class _Stop(Exception):
+    """A stop requested during a cycle: the rest of the cycle is skipped
+    at the next phase boundary and the state saved. A whole cycle (up to
+    8 minutes) outlasted TimeoutStopSec, so systemd killed the collector
+    mid-write on every deploy (26 times in 60 days, audit 2026-12-05)."""
+
+
 def _handle_signal(signum, frame):
     global _shutdown
-    log.info("received signal %d, shutting down after current cycle", signum)
+    log.info("received signal %d, stopping at the next phase boundary",
+             signum)
     _shutdown = True
+
+
+def _stop_point():
+    if _shutdown:
+        raise _Stop
 
 
 def main():
@@ -163,8 +176,12 @@ def main():
     # Ensure files are world-readable for Apache
     os.umask(0o022)
 
-    # Exclusive lock to prevent concurrent instances
-    lockfile = "/var/lib/gwmsmon/.collector.lock"
+    # Exclusive lock to prevent concurrent instances. Under systemd, in
+    # its runtime directory: the service may not write the account's
+    # home (gwmsmon-collect.service)
+    lockfile = os.path.join(
+        os.environ.get("RUNTIME_DIRECTORY", "/var/lib/gwmsmon"),
+        ".collector.lock")
     lock_fd = open(lockfile, "w")
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -217,6 +234,7 @@ def main():
             phase_t["query_all"] = time.perf_counter() - tp
             rss_phase["after_query_all"] = _rss_mb()
             _notify_watchdog(f"cycle {cycle}: query_all done")
+            _stop_point()
             neg_hosts = cfg.get("htcondor", "negotiator_collectors",
                                 fallback="")
             tp = time.perf_counter()
@@ -233,6 +251,7 @@ def main():
             phase_t["state_update"] = time.perf_counter() - tp
             rss_phase["after_state_update"] = _rss_mb()
             _notify_watchdog(f"cycle {cycle}: state_update done")
+            _stop_point()
             del jobs, summary_ads, factory_data, accounting_ads
             for _ in range(3):
                 gc.collect()
@@ -262,6 +281,9 @@ def main():
                      "in %.1fs", hist_count, completed_count,
                      phase_t["history_query"])
             _notify_watchdog(f"cycle {cycle}: history done")
+            # (not between the watermarks and update_exit_codes: saved
+            # watermarks past jobs not counted would lose them)
+            _stop_point()
 
             tp = time.perf_counter()
             state._append_timeseries()
@@ -270,11 +292,13 @@ def main():
             state.flush_snapshot(cfg)
             phase_t["flush_snapshot"] = time.perf_counter() - tp
             _notify_watchdog(f"cycle {cycle}: flush_snapshot done")
+            _stop_point()
             tp = time.perf_counter()
             state.flush_exit_codes(cfg)
             phase_t["flush_exit_codes"] = time.perf_counter() - tp
             rss_phase["after_flush"] = _rss_mb()
             _notify_watchdog(f"cycle {cycle}: flush_exit_codes done")
+            _stop_point()
 
             if cycle % TS_FLUSH_INTERVAL == 0:
                 tp = time.perf_counter()
@@ -303,6 +327,9 @@ def main():
             rss_phase["after_malloc_trim_2"] = _rss_mb()
             _notify_watchdog(f"cycle {cycle}: complete")
 
+        except _Stop:
+            log.info("cycle %d stopped for shutdown", cycle)
+            break
         except Exception:
             log.error("cycle %d failed", cycle, exc_info=True)
             if args.once:

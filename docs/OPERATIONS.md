@@ -7,6 +7,7 @@
 | gwmsmon-collect | HTCondor pool data collector | — |
 | gwmsmon-web | Flask web application | 5000 (localhost) |
 | gwmsmon-mcp | MCP server, at `:8443/mcp` (CERN only) | 5001 (localhost) |
+| gwmsmon-why-idle.timer | Why high-priority idle jobs do not start, every 30 min | — |
 | httpd | Apache reverse proxy + SSO | 80, 443 |
 
 ```bash
@@ -14,7 +15,22 @@ sudo systemctl status gwmsmon-collect gwmsmon-web gwmsmon-mcp httpd
 sudo journalctl -u gwmsmon-collect -f   # collector logs
 sudo journalctl -u gwmsmon-web -f       # web logs
 sudo journalctl -u gwmsmon-mcp -f       # MCP server logs, one line per tool call
+systemctl list-timers gwmsmon-why-idle  # last and next why-idle run
+sudo journalctl -u gwmsmon-why-idle     # why-idle runs
 ```
+
+## Service Sandbox
+
+The account the services run as, `gwmsmon`, also has a login and sudo, and its home holds its SSH
+keys, login scripts and the Python packages installed with `pip --user` (Flask, matplotlib). So
+the four units (audit 2026-12-05) keep the whole system read-only to the services
+(`ProtectSystem=strict`) except where each writes: the collector `/data/www` (the target of the
+`/var/www` symlink, which systemd does not follow) and its runtime directory; why-idle
+`/data/www/prodview` and its state directory; the web app its cache directory; the MCP nothing.
+`/var/lib/gwmsmon/.ssh` and the EOS keytab are inaccessible to all of them (only the kinit cron
+job reads the keytab). No capabilities, no new privileges, kernel and namespace restrictions;
+`tests/test_units.py` checks the essentials. `systemd-analyze security <unit>`: 3.3 to 3.5, from
+7.7 to 7.8 before.
 
 ## Deployment
 
@@ -33,7 +49,10 @@ The script rsyncs `src/gwmsmon/` and `systemd/` to the server, clears `__pycache
 | `/opt/gwmsmon/systemd/` | Service unit files |
 | `/var/www/{prodview,analysisview,globalview,poolview,factoryview}/` | Pre-computed JSON data |
 | `/var/www/globalview/exit_code_state.pickle` | Persisted exit code and efficiency state for restart recovery (~350MB, pickle) |
-| `/var/lib/gwmsmon/` | Working directory, collector lock file |
+| `/var/lib/gwmsmon/` | The service account's home and working directory; read-only to the services |
+| `/run/gwmsmon-collect/` | Collector lock file (systemd RuntimeDirectory) |
+| `/var/lib/gwmsmon-why-idle/` | Why-idle START cache (systemd StateDirectory) |
+| `/var/cache/gwmsmon-web/` | matplotlib cache of the web app (systemd CacheDirectory) |
 
 ## Configuration
 
@@ -54,10 +73,10 @@ factory_urls = <label>=<url>,<label>=<url>
 
 | File | Purpose |
 |------|---------|
-| `gwmsmon.conf` | Reverse proxy, static file aliases, SSO Location directive |
-| `gwmsmon-mcp.conf` | Port 8443: TLS VirtualHost for the MCP server only, no SSO |
+| `gwmsmon.conf` | Reverse proxy, static and JSON aliases (each with `ProxyPass ... !`, since `ProxyPass /` wins over an Alias), SSO Location directive, HTTP→HTTPS redirect, `ServerTokens Prod`, `TraceEnable Off` |
+| `gwmsmon-mcp.conf` | Port 8443: TLS VirtualHost for the MCP server only, no SSO; `ProxyPassInherit Off` so the web application's proxy rules do not reach it |
 | `oidc-gwmsmon.conf` | OIDC provider config (contains client secret, chmod 640) |
-| `ssl.conf` | TLS VirtualHost (port 443), Let's Encrypt certificate |
+| `ssl.conf` | TLS VirtualHost (port 443), Let's Encrypt certificate; any host name but cms-gwmsmon.cern.ch redirects there; HSTS for 7 days |
 
 ### CERN SSO
 
@@ -111,15 +130,18 @@ are for the Ops Console and for people in P&R and Computing Operations (`spec-gw
 
 | Tool | Answers |
 |------|---------|
-| `held_back(min_priority=110000, max_running_share=0.05, min_hours=0, limit=30)` | High-priority requests with idle jobs and little running: since when, their sites, the lower-priority cores running there |
-| `workflow(name, hours=24)` | One request: subtasks, sites, job configurations, history |
+| `waiting(min_priority=110000, max_running_share=0.05, min_hours=0, limit=30)` | High-priority requests with idle jobs and little running: since when, their sites, the reason, idle cores by reason |
+| `workflow(name, hours=24)` | One request: subtasks, sites, job configurations, history, `why_idle` (below) and the reason |
 | `site(site)` | One site: running cores by priority and category, the requests that run or wait there |
 | `pool(hours=24)` | Production as a whole: now, by priority, averages, history |
 
 Main (processing) jobs and special jobs (Merge, Cleanup, LogCollect, `JobPrio` of 10,000,000
 and more) are kept apart throughout. The transport is MCP's Streamable HTTP, stateless, JSON
 answers only (GET gives 405). It is written out in the module because the MCP Python SDK needs
-Python 3.10 and RHEL9 runs 3.9.
+Python 3.10 and RHEL9 runs 3.9. Limits (audit 2026-12-05): `Content-Type: application/json`
+only (415), an `Origin` header only from cms-gwmsmon.cern.ch, vocms860.cern.ch or localhost
+(403; MCP clients send none), batches of at most 10 messages, 4 tool calls at a time (others
+wait 10 s, then are told to retry), bodies of 64 kB, finite numbers only.
 
 What the collector writes for it (since 2026-12-04):
 - `prodview/site_priorities.json`: running cores at each site, special jobs and main jobs by
@@ -142,6 +164,64 @@ curl -s -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pool","arguments":{"hours":1}}}' \
   https://cms-gwmsmon.cern.ch:8443/mcp
 # from outside CERN this must time out
+```
+
+## Why Idle (gwmsmon-why-idle)
+
+`src/gwmsmon/why_idle.py`, run every 30 minutes by `gwmsmon-why-idle.timer` (a oneshot service,
+apart from the collector: nothing here needs to be live). For each configuration of the idle
+main jobs of each request at or above 85000, it reads one idle job's ad from its schedd and
+matches it against the slots: first by attributes (site, cores, memory, disk, wall time before
+the pilot's `GLIDEIN_ToDie`, retirement, draining), which also says what rules slots out; then
+the slots that pass by HTCondor's own matching (the job's `Requirements` and the pilot's
+`START`, with the bindings' ClassAd library), which makes the counts exact. The same checks
+on the pilots (partitionable and static slots) by their total cores, memory and disk say what
+rules a pilot out whatever runs on it; slots busy with jobs of another size are no
+restriction. Writes
+`prodview/why_idle.json`; the MCP's `workflow` tool adds it as `why_idle`, with the production
+cores running at the sites that fit by priority against the request's.
+
+What the matching is (checked 2026-12-05, spec G4): WMAgent jobs' `Requirements` test only
+architecture, OS, disk, memory, cores and file transfer; the site, the wall time against
+`GLIDEIN_ToDie`, draining, and the exact core count of dynamic slots are in the pilots' `START`.
+The attribute checks alone missed no slot that HTCondor matches over 203,574 slots, and
+overcounted only at pilots reserved to a group.
+
+Load on the pool, kept low:
+- Slots from the collectors in `negotiator_collectors` (`vocms4100`, the global pool's CERN
+  instance, and `vocms0824`, the CERN pool), only at the sites the jobs ask for, in batches
+  of 8 sites. HEPCloud's collector (`cmst1mgr2.fnal.gov:9620`: NERSC, TACC, PSC, SDSC, ...)
+  does not answer from vocms860: those sites show as `sites_not_visible` when production runs
+  there.
+- The pilots' `START` (1.1 kB each, a dozen distinct) is cached per slot in
+  `/var/lib/gwmsmon-why-idle/why_idle_cache.json` and read only for pilots started since the last run,
+  all of them once a day. `Requirements` and `WithinResourceLimits` are read per slot: a few
+  dynamic slots differ from their partitionable slot.
+- One job per configuration (at most 100 a run, the most idle first), from its schedds,
+  located in `pool` and the negotiator collectors as the collector does. The lookups run in 4
+  worker processes, one task per schedd, with a 300 s deadline: a schedd that fails is not
+  asked again in the run (its configurations go to their next schedd), and workers stuck on
+  one that never answers are killed (the bindings set no timeouts). Requests it could not read
+  are listed with why in `why_idle.json` (`skipped`), which the MCP's `not_analysed` gives.
+- Pilots the `START` cache misses are read by name in the same run (at most 2000).
+- A run takes 1.5 to 2 minutes, mostly the collector's own pace. Memory about 2.5 GB (logged
+  as max RSS; `MemoryMax=4G`), `TimeoutStartSec=20min`.
+
+The reason (`reason` in the MCP's `waiting` and `workflow`, and on the pages), for requests
+with idle main jobs only, is gwmsmon's reading of these facts by fixed rules (`REASON_RULES`
+and `_reason` in `mcp.py`), with the rule that decided it and the facts beside it: just
+submitted (idle under an hour; not claimed when the idle time is unknown), no slots at its
+sites, no pilot fits, refused by HTCondor's matching (no slot fits now and the pilot's START
+or the job's Requirements refuse it on those that pass the checks), no slot fits now, free
+slots fit but a schedd holds jobs back (its running-job limit, duty cycle, input transfers,
+from poolview; schedds of unknown state are named), free slots fit but not matched yet, or
+fitting slots full; detailed by what runs at the sites with fitting slots (all of each site,
+not only those slots), a restriction, pilots queued at its sites (factoryview) and sites not
+visible.
+
+```bash
+sudo systemctl start gwmsmon-why-idle     # run now
+jq '{updated, slots_read, configurations, errors, seconds}' /var/www/prodview/why_idle.json
 ```
 
 ## EOS Log Access
@@ -182,13 +262,19 @@ sudo chgrp gwmsmon /etc/gwmsmon-eos.keytab
 
 ## Collector Details
 
-- Cycles every ~60s (plus query time, typically 3-4min total)
+- A cycle starts every 300 s at least (about 100-250 s of work, then it sleeps)
 - Queries all HTCondor schedds in the global pool for live jobs
-- Queries schedd history for recently completed jobs (exit codes, efficiency)
-- Flushes time-series and state every 5 cycles (~20min)
-- Exclusive lock via flock at `/var/lib/gwmsmon/.collector.lock`
-- Memory usage: 5-10GB RSS (holds all job data + 7-day exit code history)
-- Memory limit: 20GB (systemd MemoryMax)
+- Queries schedd history for recently completed jobs (exit codes, efficiency), with a 300 s
+  deadline for the whole phase
+- Flushes time series every cycle (incremental), the exit-code state every 30 min
+- Exclusive lock via flock at `/run/gwmsmon-collect/.collector.lock`
+- Memory usage: 5-10GB RSS (holds all job data + 7-day exit code history); `MemoryMax=50G`
+- Stop (SIGTERM): it stops at the next phase boundary and saves its state, within
+  `TimeoutStopSec=420` (the longest phase is the history query's 300 s). Until 2026-12-05 it
+  was killed after 30 s on every deploy, mid-write, leaving temp files (41.8 GB of them were
+  deleted then).
+- EOS log lookups: only a missing file means a missing log; any other error (ticket, mount)
+  stops the pass and leaves the records as they were.
 
 ## Troubleshooting
 
@@ -196,7 +282,7 @@ sudo chgrp gwmsmon /etc/gwmsmon-eos.keytab
 ```bash
 sudo journalctl -u gwmsmon-collect -n 50 --no-pager
 # Check for lock file issues
-ls -la /var/lib/gwmsmon/.collector.lock
+ls -la /run/gwmsmon-collect/.collector.lock
 ```
 
 ### No exit code / efficiency data after restart

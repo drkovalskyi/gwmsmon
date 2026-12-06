@@ -126,14 +126,13 @@ without a certificate warning.
 `https://cms-gwmsmon.cern.ch:8443/mcp`, from CERN only and with no sign-in: CERN's perimeter
 firewall opens 80 and 443 to vocms860, not 8443. The pages and their SSO stay on 443, which
 does not serve `/mcp`. It reads the files of all five views, keeps nothing and writes nothing.
-Its tools are by gwmsmon's own entities, for any agent or person; the Ops Console is the first
-user (`spec-gwmsmon-mcp.md`).
+Specification: `spec-gwmsmon-mcp.md`.
 
 The tools follow gwmsmon's own entities, over all five views (production, analysis, global,
-pool, factory), like the website: a summary by default, more with `include=`. gwmsmon is not
-made for one client: the Ops Console is its first agentic user (owner, 2026-12-05). The tools
-of the first version (`waiting`, `workflow`, `pool`, and the per-item ones of that day) were
-replaced on 2026-12-05; what they gave is in these.
+pool, factory), like the website: a summary by default, more with `include=`. They are for any
+agent or person; no client defines them (owner, 2026-12-05). The tools of the first version
+(`waiting`, `workflow`, `pool`, and the per-item ones of that day) were replaced on 2026-12-05;
+what they gave is in these.
 
 | Tool | Answers |
 |------|---------|

@@ -1697,7 +1697,7 @@ def create_app(config_path="/etc/gwmsmon.conf"):
                 if data.get("series"):
                     combined[block] = data["series"]
             if request.args.get("special"):
-                # Special jobs apart: B0 holds them all (spec G2)
+                # Special jobs apart: B0 holds them all (spec 3)
                 special = _load_json(
                     ts_dir, f"site_priority_{site_name}_Special.json").get(
                     "series", {})

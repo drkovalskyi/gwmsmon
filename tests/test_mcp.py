@@ -1,7 +1,7 @@
 """The MCP server (gwmsmon.mcp) and what the collector records for it.
 
-The Ops Console asks whether high-priority production work is held
-back while lower-priority work runs (spec-gwmsmon-mcp.md). Special
+One of its questions: is high-priority production work held back
+while lower-priority work runs (spec-gwmsmon-mcp.md)? Special
 jobs (Merge, Cleanup, LogCollect) carry 10,000,000 times an offset
 more than their request's priority, so they are all in B0: the
 collector now records them apart at each site and in each request's

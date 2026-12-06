@@ -1560,7 +1560,7 @@ def workflow(files, base, name, hours=24):
                 out["finish"]["same_campaign_finished_90d"] = dict(
                     _typical(same), campaign=camp, request_type=rtype)
     # what explains the request first: a reader that cuts long answers
-    # (the console keeps 40,000 characters) loses the history first
+    # loses the history first
     out["why_idle"] = why
     health = _health(files, name)
     if health:
@@ -2114,9 +2114,9 @@ def finished_requests(files, base, campaign="", days=30, limit=50):
 # their entities: requests (production) and tasks (analysis), sites,
 # schedds, users, campaigns. One tool per entity, a summary by default
 # and more with include=; list() finds and ranks them; history() gives
-# any series; gwmsmon() the service itself. The analyses written for the
-# Ops Console (why idle, held jobs and memory, finish, drops, free
-# cores...) are sections of these, not tools of their own.
+# any series; gwmsmon() the service itself. The analyses (why idle,
+# held jobs and memory, finish, drops, free cores...) are sections of
+# these, not tools of their own.
 
 VIEW_DIRS = {"production": "prodview", "analysis": "analysisview",
              "global": "globalview", "pool": "poolview",
@@ -2574,8 +2574,8 @@ def _production_request(files, base, name, sections):
     return _ordered(out, REQUEST_FIRST, ("notes", "history"))
 
 
-# what explains a request first: a reader that cuts long answers (the
-# Ops Console keeps 40,000 characters) loses the history first
+# what explains a request first: a reader that cuts long answers loses
+# the history first
 REQUEST_FIRST = ("data_as_of", "data_age_seconds", "request", "url",
                  "in_queue", "priority", "main_jobs", "special_jobs",
                  "idle_since", "reason", "finish", "completions",

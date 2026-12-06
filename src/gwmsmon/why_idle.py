@@ -17,7 +17,7 @@ resources, which says what rules them out whatever runs on them.
 Then the slots that pass, by HTCondor's own matching (the job's
 Requirements and the pilot's START), which makes the count exact: the
 attributes alone overcounted by up to 8%, at pilots reserved to a
-group (spec-gwmsmon-mcp.md, G4).
+group (spec-gwmsmon-mcp.md, 5.4, checked against HTCondor).
 
 The pilots' START expressions are long and few: they are cached per
 slot in CACHE_FILE and read only for pilots started since the last
@@ -223,7 +223,7 @@ def pilot_failed_checks(pilot, p, now):
 def failed_checks(slot, p, now):
     """The attribute checks a slot fails for job parameters p. These
     are the conditions of WMAgent jobs' Requirements and of the CMS
-    pilots' START that depend on the slot (spec G4)."""
+    pilots' START that depend on the slot (spec 5.3)."""
     failed = []
     cpus = slot["cpus"]   # integers usually, but a real is a valid value
     if not _num(cpus) or (cpus != p["cores"] if slot["type"] == "Dynamic"
@@ -387,7 +387,7 @@ def what_ifs(p, slots_by_site, now, peak_mb=None, pilots_by_site=None):
 
 def largest_pilots(slots):
     """{site: [each pilot's largest slot]}: a pilot is one startd; its
-    small I/O slots are not pilots of their own (G5, 2026-12-05)."""
+    small I/O slots are not pilots of their own (spec 5.3)."""
     by_site = {}
     for s in slots:
         if s["type"] not in PILOT_TYPES:
@@ -501,7 +501,7 @@ def append_history(basedir, now, requests, keep=HISTORY_KEEP):
 
 
 def parent_name(name):
-    """A dynamic slot's partitionable slot: same START (spec G4)."""
+    """A dynamic slot's partitionable slot: same START (spec 5.3)."""
     return _DYNAMIC_RE.sub(r"\1@", name or "")
 
 

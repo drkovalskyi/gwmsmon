@@ -2,8 +2,7 @@
 
 The owner (2026-12-05): "gwmsmon is not made for the console. it's just
 the first agentic user"; the tools are overview, request, site, schedd,
-user, list, history and gwmsmon, and the analyses written for the Ops
-Console are their sections.
+user, list, history and gwmsmon, and the analyses are their sections.
 """
 
 import json

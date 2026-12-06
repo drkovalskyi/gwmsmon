@@ -1,7 +1,7 @@
 """Why high-priority idle jobs do not start (gwmsmon.why_idle).
 
 The attribute checks reproduce what WMAgent jobs' Requirements and the
-CMS pilots' START test on the slot (spec-gwmsmon-mcp.md, G4, 2026-12-05:
+CMS pilots' START test on the slot (spec-gwmsmon-mcp.md, 5.4, 2026-12-05:
 no slot missed against HTCondor's own matching over 203,574 slots).
 HTCondor's verdict on the slots that pass is given here as a callable;
 the tests run without the HTCondor bindings.

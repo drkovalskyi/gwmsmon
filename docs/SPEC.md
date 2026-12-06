@@ -682,13 +682,14 @@ JavaScript is glue, not architecture.
 
 ### 6.4 MCP Server
 
-`gwmsmon-mcp` (`src/gwmsmon/mcp.py`) serves read-only MCP tools over
-prodview's files at `https://cms-gwmsmon.cern.ch:8443/mcp`, reachable from
-CERN only, for the CMS Ops Console and for people in P&R and Computing
-Operations: `waiting`, `workflow` (with `why_idle`), `site` and `pool`. They return data, not
-verdicts; the console's checks and P&R's policy decide what is a problem.
-Requirements and design: `spec-gwmsmon-mcp.md`. Operations:
-`docs/OPERATIONS.md`, MCP Server.
+`gwmsmon-mcp` (`src/gwmsmon/mcp.py`) serves read-only MCP tools over the
+files of all five views at `https://cms-gwmsmon.cern.ch:8443/mcp`,
+reachable from CERN only, for any agent or person. The tools follow
+gwmsmon's entities, like the website: `overview`, `request`, `site`,
+`schedd`, `user`, `list`, `history` and `gwmsmon`. They return facts, and
+gwmsmon's readings with the rules and facts behind them; what counts as a
+problem is for the clients to decide. Specification:
+`spec-gwmsmon-mcp.md`. Operations: `docs/OPERATIONS.md`, MCP Server.
 
 ---
 

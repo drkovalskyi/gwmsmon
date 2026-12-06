@@ -48,8 +48,10 @@ def test_write_keeps_a_day_of_cycles(tmp_path):
     old = {"cycles": [{"t": 1000, "by_kind": {}},          # over a day ago
                       {"t": 100_000 - 600, "by_kind": {}}]}
     (tmp_path / load.LOAD_FILE).write_text(json.dumps(old))
+    log.started = 100_000 - 120
     out = load.write(str(tmp_path), log, 100_000, 120.0, {}, {"s3": 0.97})
-    assert [c["t"] for c in out["cycles"]] == [100_000 - 600, 100_000]
+    # a cycle by its start, not by when the file was written
+    assert [c["t"] for c in out["cycles"]] == [100_000 - 600, 100_000 - 120]
     k = out["last_cycle"]["by_kind"]["jobs"]
     assert k == {"queries": 2, "seconds": 3.0, "ads": 150, "bytes": 7500,
                  "failed": 1}
@@ -65,7 +67,9 @@ def test_history_skips_busy_schedds_and_keeps_their_place(monkeypatch):
     hist, completed, watermarks = query.query_history_parallel(
         _info("ok", "busy"), {"ok": "6.0", "busy": "5.0"},
         completed_since=0, timeout=30, skip={"busy"})
-    assert watermarks == {"ok": "7.0", "busy": "5.0"}
+    assert {k: v for k, v in watermarks.items()
+            if not k.startswith(query.COMPLETED_KEY)} == {"ok": "7.0",
+                                                          "busy": "5.0"}
     assert [j["_schedd"] for j in hist] == ["ok"]
     assert [j["_schedd"] for j in completed] == ["ok"]
     assert load.LOG.skipped == [{"kind": "history", "target": "busy",
@@ -73,3 +77,16 @@ def test_history_skips_busy_schedds_and_keeps_their_place(monkeypatch):
     kinds = load.by_kind(load.LOG.queries)
     assert kinds["history"]["queries"] == 1 and kinds["history"]["ads"] == 1
     assert kinds["completed"]["queries"] == 1
+
+
+def test_failed_queries_carry_since_when(tmp_path):
+    log = load.QueryLog()
+    log.started = 1000
+    log.add("jobs", "vocms0823.cern.ch", 20.0, failed=True)
+    out = load.write(str(tmp_path), log, 1100, 100.0, {}, {})
+    assert out["last_cycle"]["failed"][0]["failing_since"] == 1000
+    log = load.QueryLog()
+    log.started = 1300
+    log.add("jobs", "vocms0823.cern.ch", 20.0, failed=True)
+    out = load.write(str(tmp_path), log, 1400, 100.0, {}, {})
+    assert out["last_cycle"]["failed"][0]["failing_since"] == 1000

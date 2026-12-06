@@ -298,7 +298,9 @@ query of its own beyond four attributes on the unclaimed-slot query (`Memory`,
   when its jobs all leave the pool; `left_pool.json` (M6) lists those of the last day not back.
 - `stuck.json` (M3): idle production jobs whose sites all run nothing, by site list.
 - `free_cores.json` (M1): unclaimed cores by site (I/O slots apart) and why they stay free
-  against the idle production jobs that may run there.
+  against the idle production jobs that may run there; a retiring pilot (past
+  `GLIDEIN_ToRetire`) takes no new job; `collectors_not_read` when a negotiator collector was
+  skipped or failed (the figures are partial then).
 - `health.json` (M7, M4): from the job query, which also reads `HoldReason`, `NumJobStarts` and
   `ResidentSetSize_RAW` (exact; `ResidentSetSize` is rounded up by as much as 25%, sent only for
   jobs that have them). Finished jobs' memory and the
@@ -383,7 +385,12 @@ sudo chgrp gwmsmon /etc/gwmsmon-eos.keytab
   collectors ("Pool Load and Trends")
 - Queries all HTCondor schedds in the global pool for live jobs
 - Queries schedd history for recently completed jobs (exit codes, efficiency), with a 300 s
-  deadline for the whole phase
+  deadline for the whole phase, and the completed jobs still in each queue since the newest
+  completion read before (15 minutes of overlap; the whole 7-day window only for a schedd not
+  read before). Until 2026-12-07 the window was re-read every cycle: about 101,000 jobs, 19
+  million ads a day.
+- A query that fails is shown with since when it fails cycle after cycle (pool page, "Not
+  answering"; `gwmsmon()` `last_cycle.failed`): its schedd's jobs are in no view meanwhile.
 - Flushes time series every cycle (incremental), the exit-code state every 30 min
 - Exclusive lock via flock at `/run/gwmsmon-collect/.collector.lock`
 - Memory usage: 5-10GB RSS (holds all job data + 7-day exit code history); `MemoryMax=50G`

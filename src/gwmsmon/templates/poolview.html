@@ -28,6 +28,13 @@
   <div class="chart" data-src="/poolview/tsdata/fairshare" data-chart-type="fairshare-stacked"></div>
 </div>
 
+{% set failing = (load_info or {}).get('last_cycle', {}).get('failed', []) %}
+{% if failing %}
+<p class="why-reason"><b>Not answering gwmsmon's last cycle:</b>
+{% for q in failing %}{{ q.target }} ({{ q.kind }}{% if q.failing_since %}, failing since {{ q.failing_since.replace('T', ' ').replace('Z', ' UTC') }}{% endif %}){% if not loop.last %}; {% endif %}{% endfor %}.
+Their jobs are missing from every view until they answer.</p>
+{% endif %}
+
 <details class="section" open data-section="poolview_schedds">
   <summary><h2>Schedds ({{ schedds|length }})</h2></summary>
   <input type="text" class="table-filter" placeholder="Filter..." data-table="schedd-table">

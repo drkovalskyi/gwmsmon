@@ -725,6 +725,12 @@ def create_app(config_path="/etc/gwmsmon.conf"):
                     "stopped": len(labels),
                     "stopped_here": sum(p["label"] in labels for p in people),
                 }
+        # users with idle jobs (anywhere) and no record at a tier: its
+        # negotiator still gives each a share, at the lowest priority, but
+        # publishes none (their jobs may not even fit its sites)
+        unrecorded = {t: [p["user"] for p in people
+                          if p["pending"] and t not in p["tiers"]]
+                      for t in GROUP_TIERS}
 
         summary = _load_json(basedir, "summary.json")
         updated = summary.get("updated", 0)
@@ -748,6 +754,7 @@ def create_app(config_path="/etc/gwmsmon.conf"):
             tier_people=tier_people,
             allocation=allocation,
             last_cycle=last_cycle,
+            unrecorded=unrecorded,
             outside=sorted(outside.items(), key=lambda x: -x[1]),
             outside_used=outside_used,
             owners=owners,

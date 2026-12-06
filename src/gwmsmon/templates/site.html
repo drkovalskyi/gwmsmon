@@ -109,7 +109,7 @@
 
 {% set fc = site_info.get('free_cores') %}{% set inv = site_info.get('pilot_inventory') %}{% set fp = site_info.get('pilots') %}
 {% if fc or inv or fp or site_info.get('drop') or site_info.get('stuck_here') %}
-{% set free_labels = {'fits_idle_jobs': 'Idle jobs fit them', 'not_enough_idle_work': 'More than the idle jobs that fit need', 'no_idle_job': 'No idle production job may run here', 'too_few_cores': 'Too few cores', 'too_little_memory': 'Too little memory', 'pilot_ends_too_soon': 'Pilot ends too soon'} %}
+{% set free_labels = {'fits_idle_jobs': 'Idle jobs fit them', 'not_enough_idle_work': 'More than the idle jobs that fit need', 'no_idle_job': 'No idle production job may run here', 'too_few_cores': 'Too few cores', 'too_little_memory': 'Too little memory', 'pilot_ends_too_soon': 'Pilot ends or retires too soon'} %}
 <details class="section" open data-section="prodview_site_capacity" id="capacity">
   <summary><h2>Pilots and Free Cores</h2></summary>
   {% set d = site_info.get('drop') %}

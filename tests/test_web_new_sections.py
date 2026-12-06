@@ -245,6 +245,9 @@ def test_group_page_tier_tab(client, tmp_path):
     assert "It allowed analysis 50 cores here." in _pane(html, "T1")
     assert "Allowed, no free slot matched" in _rows(_pane(html, "US_T2"))[
         "alice"]
+    # carol and dave: idle jobs elsewhere, no T1 record: still a share
+    assert "2 more with idle jobs elsewhere and no record here (carol, " \
+        "dave)" in _pane(html, "T1")
     assert "No report from the nonUS_T2_T3 negotiator" in \
         _rows(_pane(html, "nonUS_T2_T3"))["dave"]
     # an unknown tab falls back to all tiers

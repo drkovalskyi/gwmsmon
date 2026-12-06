@@ -256,11 +256,11 @@ def main():
                                  if neg_hosts else {})
             phase_t["acct_ads"] = time.perf_counter() - tp
             tp = time.perf_counter()
-            free_by_site = {}
+            free_by_site, free_missing = {}, []
             unclaimed_by_tier = (
                 query_unclaimed_by_tier(
                     neg_hosts, skip=load.dropping(load.LOG.collectors),
-                    by_site=free_by_site)
+                    by_site=free_by_site, missing=free_missing)
                 if neg_hosts else {})
             phase_t["unclaimed"] = time.perf_counter() - tp
             rss_phase["after_acct_ads"] = _rss_mb()
@@ -322,7 +322,8 @@ def main():
             tp = time.perf_counter()
             try:
                 trends.write_snapshot_files(pv_basedir, state.snapshot,
-                                            free_by_site, state.updated)
+                                            free_by_site, state.updated,
+                                            missing=free_missing)
                 if trend is not None:
                     trend.update(state.snapshot, free_by_site, state.updated)
             except Exception:

@@ -1725,7 +1725,10 @@ def gwmsmon_load(files, base):
         "seconds": last.get("seconds"),
         "by_kind": last.get("by_kind", {}),
         "slowest": queries[:10],
-        "failed": [q for q in queries if q.get("failed")],
+        "failed": [dict(q, failing_since=_iso(q["failing_since"]))
+                   if q.get("failing_since") else q
+                   for q in last.get("failed")
+                   or [q for q in queries if q.get("failed")]],
         "skipped": last.get("skipped", []),
     }
     cycles = data.get("cycles", [])
@@ -1761,9 +1764,11 @@ def gwmsmon_load(files, base):
         "collector queries; factory_xml is HTTP to the factories; "
         "why_idle_slots, why_idle_pilots and why_idle_jobs are the "
         "why-idle run's (every 30 minutes). bytes is estimated from the "
-        "records' size as JSON (0 where not estimated); a failed query "
-        "counts its time until it failed. A cycle starts every 5 minutes "
-        "at most.")
+        "records' size as JSON (0 for factory_xml); a failed query counts "
+        "its time until it failed. last_cycle.seconds runs from the "
+        "cycle's start to its last query; the cycle then writes its files "
+        "(gwmsmon()'s cycle_time is the whole cycle). A cycle starts every "
+        "5 minutes at most.")
     notes.append(
         f"Back-off: a schedd at {load.SCHEDD_BUSY_DUTY:.0%} duty cycle or "
         f"more is not asked for its history (at most "
@@ -1849,6 +1854,11 @@ def free_cores(files, base, site=""):
     notes = []
     out = _freshness(data.get("updated", 0), notes)
     out["totals"] = data.get("totals", {})
+    if data.get("collectors_not_read"):
+        out["collectors_not_read"] = data["collectors_not_read"]
+        notes.append("Partial: the slots of " + ", ".join(
+            m["collector"] for m in data["collectors_not_read"])
+            + " were not read this cycle, so their free cores are missing.")
     sites = data.get("sites", {})
     if site:
         _check_name(site, "site")
@@ -1880,7 +1890,10 @@ def free_cores(files, base, site=""):
         "need), no_idle_job (no idle production job may run there), or "
         "the check that rules out the most idle jobs: too_few_cores, "
         "too_little_memory, pilot_ends_too_soon (the job's wall time is "
-        "longer than the pilot has left before it ends, GLIDEIN_ToDie). "
+        "longer than the pilot has left before it ends, GLIDEIN_ToDie, or "
+        "the pilot is retiring, past GLIDEIN_ToRetire, and takes no new "
+        "job). collectors_not_read: collectors whose slots were not read "
+        "this cycle (the figures are partial then). "
         "Memory in MB and time left in minutes. weekly_pressure: average "
         "running, idle and free cores per week, from gwmsmon's hourly "
         "history (kept since 2026-12-05).")
@@ -2254,7 +2267,16 @@ def _overview(files, base, view):
     totals = _vload(files, view, "totals.json") or {}
     entries = _entries(view, totals)
     label = "request" if view == "production" else "user"
-    out["entries"] = len(entries)
+    # with jobs running or idle now (what the pages list), and those
+    # known only by jobs that finished within the 7 days kept
+    active = [e for e in entries
+              if e[1].get("Running") or e[1].get("MatchingIdle")]
+    out["entries"] = len(active)
+    out["entries_with_finished_jobs_only"] = len(entries) - len(active)
+    notes.append(f"entries: the view's {label}s with jobs running or idle "
+                 "now (the pages list these; the global view's page one row "
+                 "per user and group); entries_with_finished_jobs_only: "
+                 "known only by jobs that finished in the 7 days kept.")
     out["largest_running"] = _largest(entries, "CpusInUse", label)
     out["largest_idle"] = _largest(entries, "CpusPending", label)
     sites = _vload(files, view, "site_summary.json") or {}
@@ -2286,6 +2308,8 @@ def _overview(files, base, view):
             "idle_cores": sum(r["main"]["CpusPending"] for r in hp)}
         fc = files.load("free_cores.json", required=False, cache=True) or {}
         out["free_cores"] = fc.get("totals")
+        if fc.get("collectors_not_read"):
+            out["free_cores_collectors_not_read"] = fc["collectors_not_read"]
         out["pilots_in_pool"] = (files.load(
             "pilots.json", required=False, cache=True) or {}).get("totals")
         out["weekly_pressure"] = trends.weekly_pressure(os.path.join(

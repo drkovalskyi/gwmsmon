@@ -97,6 +97,11 @@ def free_shape(ad_values, now):
     todie, mct = ad_values.get("GLIDEIN_ToDie"), ad_values.get("MyCurrentTime")
     left = (todie - mct) if isinstance(todie, (int, float)) \
         and isinstance(mct, (int, float)) else 0
+    # a retiring pilot (past GLIDEIN_ToRetire) takes no new job
+    retire = ad_values.get("GLIDEIN_ToRetire")
+    if isinstance(retire, (int, float)) and isinstance(mct, (int, float)) \
+            and mct >= retire:
+        left = 0
     minutes = max(0, min(LEFT_HOURS_CAP * 60, int(left // 60)))
     io = ad_values.get("SlotTypeID") == IO_SLOT_TYPE
     return (int(cpus) if isinstance(cpus, (int, float)) else 0,
@@ -166,7 +171,7 @@ def why_free(shape_key, configs):
     return FREE_REASONS[max(against, key=against.get)]
 
 
-def free_cores(free_by_site, workflows, now):
+def free_cores(free_by_site, workflows, now, missing=()):
     """Free cores by site and why they stay free. Cores of shapes an idle
     job fits count as fits_idle_jobs only up to the cores of the idle
     jobs that fit them; the rest is not_enough_idle_work (3,212 free cores
@@ -206,9 +211,13 @@ def free_cores(free_by_site, workflows, now):
         totals["io_slots"] += s["io_slots"]
         for k, v in by_reason.items():
             totals["by_reason"][k] = totals["by_reason"].get(k, 0) + v
-    return {"updated": int(now), "totals": totals,
-            "sites": dict(sorted(sites.items(),
-                                 key=lambda kv: -kv[1]["free_cores"]))}
+    out = {"updated": int(now), "totals": totals,
+           "sites": dict(sorted(sites.items(),
+                                key=lambda kv: -kv[1]["free_cores"]))}
+    if missing:
+        # their slots are not counted: the figures are partial
+        out["collectors_not_read"] = list(missing)
+    return out
 
 
 # --- Stuck work (M3) ---
@@ -572,14 +581,15 @@ class Trends:
                                 exc_info=True)
 
 
-def write_snapshot_files(basedir, snap, free_by_site, now):
+def write_snapshot_files(basedir, snap, free_by_site, now, missing=()):
     """stuck.json (M3) and free_cores.json (M1), from this cycle."""
     pv = snap.get("prodview", {})
     _atomic_json(os.path.join(basedir, "stuck.json"),
                  stuck(pv.get("workflows", {}),
                        snap.get("_site_cpus_cat", {}), now))
     _atomic_json(os.path.join(basedir, "free_cores.json"),
-                 free_cores(free_by_site, pv.get("workflows", {}), now))
+                 free_cores(free_by_site, pv.get("workflows", {}), now,
+                            missing))
 
 
 def read_tsv(path, since=0):

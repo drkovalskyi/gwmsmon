@@ -112,7 +112,8 @@ def collector_state(htcondor, hosts, log=LOG):
             log.add("collector_ad", host, time.time() - t0, failed=True)
             out[host] = {"error": str(e)[:200]}
             continue
-        log.add("collector_ad", host, time.time() - t0, len(ads))
+        log.add("collector_ad", host, time.time() - t0, len(ads),
+                estimate_ad_bytes(ads, list(COLLECTOR_ATTRS)))
         if not ads:
             out[host] = {}
             continue
@@ -167,9 +168,19 @@ def write(basedir, log, now, cycle_seconds, collectors, busy):
         old = {}
     kinds = by_kind(log.queries)
     cycles = [c for c in old.get("cycles", []) if c.get("t", 0) > now - DAY]
-    cycles.append({"t": int(now), "seconds": round(cycle_seconds, 1),
+    # t: when the cycle started; seconds: from then to its last query
+    # (the cycle goes on writing files: gwmsmon()'s cycle_time is all of it)
+    cycles.append({"t": int(log.started or now),
+                   "seconds": round(cycle_seconds, 1),
                    "by_kind": kinds, "skipped": len(log.skipped)})
     queries = sorted(log.queries, key=lambda q: -q["seconds"])
+    # every query that failed, with since when it fails cycle after cycle
+    # (vocms0823 failed every cycle for days, seen only in the journal)
+    before = {(q["kind"], q["target"]): q.get("failing_since")
+              for q in old.get("last_cycle", {}).get("failed", [])}
+    failed = [dict(q, failing_since=before.get((q["kind"], q["target"]))
+                   or int(log.started or now))
+              for q in log.queries if q.get("failed")]
     out = {
         "updated": int(now),
         "last_cycle": {
@@ -178,6 +189,7 @@ def write(basedir, log, now, cycle_seconds, collectors, busy):
             "by_kind": kinds,
             "queries": queries[:TOP_QUERIES],
             "queries_not_listed": max(0, len(queries) - TOP_QUERIES),
+            "failed": failed,
             "skipped": log.skipped,
             "collectors": collectors,
             "busy_schedds": busy,

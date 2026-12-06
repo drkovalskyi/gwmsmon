@@ -134,3 +134,15 @@ def test_lifetime_efficiency_kept_while_completions_continue():
     s.snapshot = {"prodview": {"workflows": {"Other": {}}}}
     s.maintenance()
     assert set(s.efficiency_lifetime) == {"Absent"}
+
+
+def test_retiring_pilot_and_unread_collector():
+    now = 1000
+    shape = trends.free_shape({"Cpus": 8, "Memory": 16000,
+                               "GLIDEIN_ToDie": now + 10 * H,
+                               "GLIDEIN_ToRetire": now - 60,
+                               "MyCurrentTime": now}, now)
+    assert shape[2] == 0          # retiring: no time for a new job
+    out = trends.free_cores({}, {}, now, missing=[
+        {"collector": "vocms0824.cern.ch", "why": "query failed"}])
+    assert out["collectors_not_read"][0]["collector"] == "vocms0824.cern.ch"

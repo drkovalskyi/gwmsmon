@@ -221,6 +221,5 @@ def test_request_page_exit_codes_use_7d(client, tmp_path):
     }))
     html = client.get("/prodview/request/ReReco-2024").get_data(
         as_text=True)
-    assert "Exit Codes (last 7d)" in html
-    assert "Exit Codes (last 3h)" not in html
+    assert "Failures by exit code, last 7 days" in html
     assert "code=8028" in html

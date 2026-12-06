@@ -107,10 +107,10 @@ def test_request_page_of_inactive_workflow_shows_zero(tmp_path, cfg_path):
     html = app.test_client().get("/prodview/request/WF-OLD").get_data(
         as_text=True)
     stats = dict((label, value) for value, label in re.findall(
-        r'stat-value">([^<]*)</div>\s*<div class="stat-label">([^<]*)<',
+        r'stat-value">([^<]*)</div><div class="req-tile-label">([^<]*)<',
         html))
-    assert stats["Running Jobs"] == "0"
-    assert stats["CPUs in Use"] == "0"
+    assert stats["cores running"] == "0"
+    assert stats["cores idle"] == "0"
     assert "T2_CH_CERN" not in html  # no live sites, no completions
 
 

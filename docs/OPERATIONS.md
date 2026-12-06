@@ -297,6 +297,13 @@ query of its own beyond four attributes on the unclaimed-slot query (`Memory`,
   and last cycle in the pool, core-hours, largest running cores, campaign and type, written
   when its jobs all leave the pool; `left_pool.json` (M6) lists those of the last day not back.
 - `stuck.json` (M3): idle production jobs whose sites all run nothing, by site list.
+- `schedd_queue.json` (2026-12-07): each production schedd's jobs by request, subtask, queue
+  keys (`JobPrio`, `PostJobPrio1`, `PostJobPrio2`, read with the jobs) and shape: idle and
+  running jobs, the oldest idle job. The MCP gives a schedd's queue in HTCondor's order
+  (`schedd(name, include="queue")`) and a request's standing on its schedds (`schedd_queue`):
+  facts for agents to compare requests; gwmsmon draws no conclusion from them. The case:
+  BTV-00034 at 110000 ran almost nothing on vocms0255 behind BTV-00036's jobs of the same
+  priority and number of sites from an older agent task (`PostJobPrio2`).
 - `free_cores.json` (M1): unclaimed cores by site (I/O slots apart) and why they stay free
   against the idle production jobs that may run there; a retiring pilot (past
   `GLIDEIN_ToRetire`) takes no new job; `collectors_not_read` when a negotiator collector was
@@ -314,6 +321,16 @@ Attention tab, request pages' Finish and Job Health sections and what-ifs and hi
 site pages' Pilots and Free Cores, the pool view's gwmsmon's Load on the Pool, the global view's
 Pilots in the Pool, and `/prodview/campaigns`, `/prodview/releases`, `/prodview/finished`. They
 call the MCP's functions, so the pages and the MCP give the same answers.
+
+Production request pages (`/prodview/request/<name>`, 2026-12-07, template `request_prod.html`;
+the analysis and global views keep `request.html`): the short name (the PrepID) and the state now
+in cores and jobs; the running and idle history with its change over 24 hours (MCP `last_24h`);
+why it does not run more: gwmsmon's reason, then the request's own facts (its place in its
+schedds' queues from `schedd_queue.json`, free capacity, fair share, pilots), the slot details
+folded; when it will finish, at the pace it runs now (the 24-hour pace scaled by the cores running
+now against their 24-hour mean, MCP `hours_to_finish_at_running_now`) and the last 24 hours'; how
+its jobs finish; sites in two views (now, finished); subtasks, memory, request details and sources
+folded. Design: `design/evaluation-request-page.md`, `design/wireframes-request-page.html`.
 
 Global view group pages (`/globalview/group/<group>`, 2026-12-06): all tiers, each tier
 (`?tier=T1` or `#acct-T1`) and, when the group runs there, the sites outside the tiers' negotiators

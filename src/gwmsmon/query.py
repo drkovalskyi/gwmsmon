@@ -46,6 +46,10 @@ JOB_PROJECTION = [
     "WMAgent_RequestName",
     "WMAgent_SubTaskName",
     "JobPrio",
+    # a schedd's queue order after JobPrio; WMCore sets them to minus the
+    # job's number of sites and minus the agent's task id
+    "PostJobPrio1",
+    "PostJobPrio2",
     "CRAB_UserHN",
     "CRAB_ReqName",
     "CONDORA_RequestName",

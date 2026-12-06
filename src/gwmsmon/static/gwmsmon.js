@@ -583,6 +583,8 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
 
   function chartW(el) {
     var w = el.clientWidth;
+    // data-wide: the chart takes its container's whole width
+    if (el.dataset.wide) return w > 0 ? w : CHART_W;
     return w > 0 ? Math.min(w, CHART_W) : CHART_W;
   }
 

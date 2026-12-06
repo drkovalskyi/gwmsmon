@@ -92,13 +92,22 @@ def test_overview_high_priority_idle(client):
 
 def test_request_page_why_idle(client):
     html = client.get("/prodview/request/HighReq").get_data(as_text=True)
-    assert "Reason: Fitting slots busy" in html
+    assert "<b>Fitting slots busy</b>" in html
     assert 'data-section="prodview_req_whyidle_details"' in html
     assert "Rules out most pilots (50)" in html
     assert "T2_B" in html.split("No slots in the pool")[1][:80]
-    # requests the job did not cover still get main and special jobs
+    # the order of the page: state, history, why, finish, finishes, sites
+    order = [html.index(x) for x in ('class="req-tiles"', 'id="history"',
+                                     'id="why-idle"', 'id="finish"',
+                                     'id="finished"', 'id="sites"')]
+    assert order == sorted(order)
+    # the details folded, cores never called CPUs in the new sections
+    assert '<details class="section req-fold" data-section=' \
+        '"prodview_req_whyidle_details">' in html
+    assert "CPUs" not in html.split('id="history"')[1].split('id="sites"')[0]
+    # requests the job did not cover: main jobs in the tiles, no details
     html = client.get("/prodview/request/LowReq").get_data(as_text=True)
-    assert "Special (Merge, Cleanup, LogCollect)" in html
+    assert "cores running" in html and "main jobs" in html
     assert "Configuration 1" not in html
 
 
@@ -125,3 +134,23 @@ def test_overview_details_toggle_remembered(client):
         .split('id="tab-hpidle"')[1].split("end tab-hpidle")[0]
     assert 'id="hpidle-details-toggle" >' in tab        # unchecked
     assert "hide-details" in tab.split('id="hpidle-table"')[0][-200:]
+
+
+def test_request_page_shows_its_place_in_the_schedd_queue(client, tmp_path):
+    """The facts an operator needs about its schedd's queue, without a
+    conclusion drawn (BTV-00034, 2026-12-06)."""
+    (tmp_path / "prodview" / "schedd_queue.json").write_text(json.dumps({
+        "schedds": {"vocms0100.cern.ch": {
+            "HighReq": {"/HighReq/Proc": {"110000|-2|-200|8|2000|0|2": {
+                "IdleJobs": 10, "IdleCores": 80, "OldestIdleQDate": 1000}}},
+            "cmsunified_task_Other-00036__v1_T_261130_203201_5148": {
+                "/x/Proc": {"110000|-2|-100|8|2000|0|2": {
+                    "IdleJobs": 7, "RunningJobs": 50,
+                    "OldestIdleQDate": 2000}}}}}}))
+    html = client.get("/prodview/request/HighReq").get_data(as_text=True)
+    why = html.split('id="why-idle"')[1].split('id="finish"')[0]
+    assert "In its schedd's queue." in why
+    assert "On vocms0100.cern.ch, 7 idle jobs of other requests rank ahead " \
+        "of its 10" in why
+    assert ">Other-00036</a> (50 running; same priority and 2 sites, an " \
+        "older task in the agent)" in why

@@ -1,0 +1,282 @@
+{% extends "base.html" %}
+{# A production request (proposal A, 2026-12-07): its state now and what
+   changed, why it does not run more, when it will finish, how its jobs
+   finish, where; the rest folded. Cores throughout, never "CPUs". #}
+{% block title %}{{ short_name }} — Production — gwmsmon{% endblock %}
+{% block content %}
+{% from "_reason.html" import reason_points %}
+{% set wi = wf_info or {} %}
+{% set mj = wi.get('main_jobs') or {} %}{% set sj = wi.get('special_jobs') or {} %}
+{% set why = wi.get('why_idle') %}
+{% set day = wi.get('last_24h') %}
+{% set f = wi.get('finish') %}
+{% set jh = wi.get('jobs_health') or {} %}
+{% set wins = exit_codes.get('windows', {}) if exit_codes else {} %}
+{% set eff = exit_codes.get('efficiency', {}) if exit_codes else {} %}
+{% set steps = (metadata.get('CMS_CampaignName') or '').split(',') if metadata.get('CMS_CampaignName') else [] %}
+
+<div class="req-head">
+  <p class="req-crumb"><a href="/prodview/">Production</a> › Request</p>
+  <div class="req-title-row">
+    <h1 class="req-title">{{ short_name }}</h1>
+    <a class="req-button" href="https://cmsweb.cern.ch/reqmgr2/data/request?name={{ name }}" target="_blank" rel="noopener">Request Manager</a>
+  </div>
+  <p class="req-fullname">{{ name }}</p>
+  <p class="req-facts">
+    {% if wi.priority %}<span class="req-badge">Priority {{ wi.priority|fmt }}</span>{% endif %}
+    {% if metadata.get('CMS_RequestType') %}<span class="req-badge muted">{{ metadata.CMS_RequestType }}{% if steps|length > 1 %}, {{ steps|length }} steps{% endif %}</span>{% endif %}
+    {% if steps %}<span class="req-badge muted" title="Its first step's campaign">{{ steps[0] }}</span>{% endif %}
+  </p>
+</div>
+
+<div class="req-tiles">
+  <div class="req-tile"><div class="stat-value">{{ mj.get('running_cores', req_totals.CpusInUse)|fmt }}</div><div class="req-tile-label">cores running</div><div class="req-tile-sub">{{ mj.get('running_jobs', req_totals.Running)|fmt }} main jobs{% if sj.get('running_jobs') %}; {{ sj.running_jobs|fmt }} special jobs apart{% endif %}</div></div>
+  <div class="req-tile"><div class="stat-value">{{ mj.get('idle_cores', req_totals.CpusPending)|fmt }}</div><div class="req-tile-label">cores idle</div><div class="req-tile-sub">{{ mj.get('idle_jobs', req_totals.MatchingIdle)|fmt }} main jobs{% if wi.idle_since %}, idle since {{ wi.idle_since[5:16].replace('T', ' ') }} UTC{% endif %}</div></div>
+  {% set w3 = wins.get('3h', {}) %}
+  <div class="req-tile"><div class="stat-value">{{ w3.get('total', 0)|fmt }}</div><div class="req-tile-label">jobs finished in 3 hours</div><div class="req-tile-sub {% if w3.get('failure_rate', 0) > 0.05 %}warn{% endif %}">{% if w3.get('total') %}{{ (100 * w3.failure_rate)|round(1) }}% failed{% else %}none finished{% endif %}</div></div>
+  {% set rs = jh.get('restarted', {}) %}
+  <div class="req-tile"><div class="stat-value {% if jh.get('held') %}warn{% endif %}">{{ (jh.held.jobs if jh.get('held') else 0)|fmt }}</div><div class="req-tile-label">jobs held</div><div class="req-tile-sub">{{ (rs.get('1', 0) + rs.get('2-3', 0) + rs.get('4+', 0))|fmt }} started before ({{ rs.get('4+', 0)|fmt }} four times or more)</div></div>
+</div>
+
+<section class="req-section" id="history">
+  <div class="req-section-head">
+    <h2>Running and idle cores</h2>
+    <div class="window-bar">
+      {% for key, label in [('daily', '24 h'), ('weekly', '7 d'), ('monthly', '30 d')] %}
+      <a class="window-opt {% if chart_range == key %}window-opt-active{% endif %}" href="?range={{ key }}#history">{{ label }}</a>
+      {% endfor %}
+    </div>
+  </div>
+  {% if day %}
+  {% set r = day.running_cores %}{% set i = day.idle_cores %}
+  <p class="req-change">
+    {%- if r.now < 0.5 * r.most and r.most >= 100 %}Running fell from {{ r.most|fmt }} cores at {{ r.most_at[5:16]|replace('T', ' ') }} UTC to {{ r.now|fmt }} now
+    {%- elif r.now > 2 * r.least and r.now - r.least >= 100 %}Running rose from {{ r.least|fmt }} cores at {{ r.least_at[5:16]|replace('T', ' ') }} UTC to {{ r.now|fmt }} now
+    {%- else %}Running stayed between {{ r.least|fmt }} and {{ r.most|fmt }} cores
+    {%- endif %}; idle cores {{ i.now|fmt }} now, between {{ i.least|fmt }} and {{ i.most|fmt }} over the last 24 hours (main jobs).
+  </p>
+  {% endif %}
+  <div class="chart req-chart" data-wide="1" data-src="/prodview/tsdata/request/{{ name }}" data-interval="{{ chart_range }}"></div>
+</section>
+
+{% if wi %}
+<section class="req-section" id="why-idle">
+  <h2>Why it is not running more</h2>
+  {% if wi.reason %}
+  <div class="why-reason"><b>{{ wi.reason.title }}</b>{% if why and why.configurations|length > 1 %} <span class="muted">(its largest configuration)</span>{% endif %}{{ reason_points(wi.reason) }}</div>
+  <p class="section-note">gwmsmon's reading of the slots, every 30 minutes, by fixed rules; the facts below are this request's own, for anyone to judge.</p>
+  {% elif not mj.get('idle_jobs') %}
+  <p class="section-note">No idle main jobs now: nothing is held back.</p>
+  {% else %}
+  {% for n in wi.notes if 'why_idle' in n and 'reason is' not in n %}<p class="section-note">{{ n }}</p>{% endfor %}
+  {% endif %}
+  {% set c = why.configurations|sort(attribute='idle_jobs', reverse=true)|first if why and why.configurations else None %}
+  {% if queue or c %}
+  <ul class="req-facts-list">
+    {% for q in queue %}{% for row in q.its_rows if row.job_prio < 10000000 and row.idle_jobs %}{% if loop.first %}
+    <li><b>In its schedd's queue.</b> On {{ q.schedd }}, {{ row.idle_jobs_of_others_ahead|fmt }} idle jobs of other requests rank ahead of its {{ row.idle_jobs|fmt }}{% if row.largest_ahead_same_shape %}: {% for a in row.largest_ahead_same_shape[:2] %}{{ a.idle_jobs|fmt }} of <a href="/prodview/request/{{ a.request }}">{{ a.request|request_short }}</a> ({{ a.running_jobs|fmt }} running{% if a.job_prio == row.job_prio and a.sites == row.sites %}; same priority and {{ a.sites }} sites, an older task in the agent{% elif a.job_prio > row.job_prio %}; priority {{ a.job_prio|fmt }}{% endif %}){% if not loop.last %}, {% endif %}{% endfor %}{% endif %}.
+      <span class="muted">A schedd offers its jobs by priority, then by fewer sites, then by the agent's older task.</span></li>
+    {% endif %}{% endfor %}{% endfor %}
+    {% if c %}
+    <li><b>Free capacity that fits.</b> {{ c.free_jobs|fmt }} of its jobs, in {{ c.slots_fit_free|fmt }} free slots; {{ c.slots_fit_busy|fmt }} slots of its shape are busy{% set run = c.get('cores_running_at_fitting_sites') or {} %}{% if run.get('same_priority_others_production') %}, and at those sites {{ run.same_priority_others_production|fmt }} cores run other production work at the same priority{% endif %}.</li>
+    {% if c.fair_share and c.fair_share.stopped_at %}<li><b>Fair share.</b> The {{ c.fair_share.stopped_at|join(', ') }} negotiators stopped {{ c.fair_share.group }} at its share in their last cycle.</li>{% endif %}
+    <li><b>Pilots.</b> {{ c.pilots_could_fit|fmt }} of the {{ c.pilots_at_sites|fmt }} pilots at its sites could take it{% if c.pilots_at_its_sites %}; {{ c.pilots_at_its_sites.queued|fmt }} more are queued there ({{ c.pilots_at_its_sites['from'] }} only){% endif %}.</li>
+    {% endif %}
+  </ul>
+  {% endif %}
+  {% if why and why.configurations %}
+  <details class="section req-fold" data-section="prodview_req_whyidle_details">
+    <summary><h2>Slot details{% if why.configurations|length > 1 %} ({{ why.configurations|length }} configurations){% else %}: {{ c.cores }} cores, {{ (c.memory_mb / 1000)|round(1) }} GB, {{ (c.disk_kb / 1000000)|round(1) }} GB disk, {{ (c.walltime_min / 60)|round(1) }} h{% endif %}</h2></summary>
+    {% include "_why_details.html" %}
+  </details>
+  {% endif %}
+</section>
+{% endif %}
+
+{% if f %}
+<section class="req-section" id="finish">
+  <h2>When it will finish</h2>
+  {% set same = f.get('same_campaign_finished_90d') %}
+  <div class="req-tiles">
+    <div class="req-tile"><div class="stat-value">{{ f.main_jobs_in_pool|fmt }}</div><div class="req-tile-label">main jobs in the pool</div><div class="req-tile-sub">idle and running; work not yet submitted is in WMStats</div></div>
+    <div class="req-tile"><div class="stat-value">{% if f.get('hours_to_finish_at_running_now') is not none %}{{ f.hours_to_finish_at_running_now }} h{% else %}&ndash;{% endif %}</div><div class="req-tile-label">at the pace it runs now</div><div class="req-tile-sub">{% if f.get('per_hour_running_now') is not none %}{{ f.per_hour_running_now|round|int|fmt }} jobs an hour: the 24-hour pace scaled to the cores running now{% else %}nothing runs now{% endif %}</div></div>
+    <div class="req-tile"><div class="stat-value">{% if f.hours_to_finish_at_24h_pace is not none %}{{ f.hours_to_finish_at_24h_pace }} h{% else %}&ndash;{% endif %}</div><div class="req-tile-label">at the last 24 hours' pace</div><div class="req-tile-sub">{{ f.per_hour_24h|round|int|fmt }} jobs an hour{% if f.covers_hours_24h %}, over the {{ f.covers_hours_24h }} hours counted{% endif %}</div></div>
+    <div class="req-tile"><div class="stat-value">{% if same and same.median_hours_in_pool is not none %}{{ same.median_hours_in_pool }} h{% else %}&ndash;{% endif %}</div><div class="req-tile-label">typical for its campaign</div><div class="req-tile-sub">{% if same and same.median_hours_in_pool is not none %}{{ same.requests_with_known_time }} finished requests whose whole time gwmsmon saw{% else %}no finished request to compare{% endif %}</div></div>
+  </div>
+  <p class="section-note">Failed jobs count as finished. The 3-hour pace: {{ f.per_hour_3h|round|int|fmt }} jobs an hour{% if f.hours_to_finish_at_3h_pace is not none %}, {{ f.hours_to_finish_at_3h_pace }} h{% endif %}.</p>
+</section>
+{% endif %}
+
+{% set any_completions = wins.get('3h', {}).get('total', 0) or wins.get('24h', {}).get('total', 0) or wins.get('7d', {}).get('total', 0) %}
+{% if any_completions or wf_info %}
+<section class="req-section" id="finished">
+  <h2>How its jobs finish</h2>
+  {% set lt_eff = exit_codes.get('lifetime_efficiency') if exit_codes else None %}
+  <div class="req-two">
+    <div class="req-col">
+      {% if not any_completions %}<p class="section-note">No job of it finished in the last 7 days.</p>{% else %}
+      <table class="data-table compact req-table">
+        <thead><tr><th>Period</th><th data-sort="num">Jobs finished</th><th data-sort="num">Failed</th><th data-sort="num">Failure rate</th><th data-sort="num" title="CPU time over wall time times cores">CPU efficiency</th><th data-sort="num" title="The share of slot time spent in jobs that succeeded">Time in successful jobs</th></tr></thead>
+        <tbody>
+        {% for wlabel, plabel in [('3h', 'Last 3 hours'), ('24h', 'Last 24 hours'), ('7d', 'Last 7 days')] %}
+        {% set w = wins.get(wlabel, {}) %}{% set we = eff.get(wlabel, {}) %}
+        {% if w.get('total', 0) %}
+        <tr><td>{{ plabel }}</td><td>{{ w.total|fmt }}</td>
+          <td>{% if w.failures %}<a href="/prodview/failed?request={{ name }}">{{ w.failures|fmt }}</a>{% else %}0{% endif %}</td>
+          <td class="{% if w.failure_rate > 0.05 %}warn{% endif %}">{{ (w.failure_rate * 100)|round(1) }}%</td>
+          <td class="{% if we.get('running_eff', 0) and we.running_eff < 0.5 %}warn{% endif %}">{{ (we.get('running_eff', 0) * 100)|round(1) }}%</td>
+          <td>{{ (we.get('processing_eff', 0) * 100)|round(1) }}%</td></tr>
+        {% endif %}
+        {% endfor %}
+        {% if lt_eff %}<tr class="muted"><td title="Since gwmsmon counted its first completion{% if lt_eff.since %} ({{ lt_eff.since|utc }}){% endif %}, not its whole life">Since tracked</td><td></td><td></td><td></td><td>{{ (lt_eff.running_eff * 100)|round(1) }}%</td><td>{{ (lt_eff.processing_eff * 100)|round(1) }}%</td></tr>{% endif %}
+        </tbody>
+      </table>
+      {% set codes_7d = wins.get('7d', {}).get('annotated', [])|rejectattr('code', 'equalto', '0')|list %}
+      {% if codes_7d %}
+      <h3 class="req-h3">Failures by exit code, last 7 days</h3>
+      <div class="table-scroll req-scroll-short">
+      <table class="data-table compact sortable" data-sort-default="1:desc">
+        <thead><tr><th data-sort="num">Exit code</th><th data-sort="num">Jobs</th><th>Meaning</th></tr></thead>
+        <tbody>
+        {% for e in codes_7d %}
+        <tr><td><a href="/prodview/exitcode/{{ e.code }}">{{ e.code }}</a></td><td><a href="/prodview/failed?request={{ name }}&code={{ e.code }}">{{ e.count|fmt }}</a></td><td>{{ e.desc }}</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+      </div>
+      {% endif %}
+      {% endif %}
+    </div>
+    <div class="req-col req-charts">
+      <div class="chart" data-src="/prodview/json/{{ name }}/completion_histogram.json" data-chart-type="histogram"></div>
+      <div class="chart" data-src="/prodview/json/{{ name }}/completion_histogram.json" data-chart-type="efficiency"></div>
+    </div>
+  </div>
+</section>
+{% endif %}
+
+{% if sites %}
+<section class="req-section" id="sites">
+  <div class="req-section-head">
+    <h2>Sites ({{ sites|length }})</h2>
+    <input type="text" class="table-filter" placeholder="Find a site" data-table="req-sites-now" aria-label="Find a site">
+  </div>
+  <div class="tab-bar">
+    <button class="tab-btn active" data-tab="tab-sites-now">Running and waiting now</button>
+    <button class="tab-btn" data-tab="tab-sites-done">How jobs finished there</button>
+  </div>
+  <div class="tab-pane active" id="tab-sites-now">
+    <div class="table-scroll">
+    <table class="data-table sortable req-table" id="req-sites-now" data-sort-default="2:desc">
+      <thead><tr><th>Site</th><th data-sort="num">Running jobs</th><th data-sort="num">Running cores</th><th data-sort="num" title="Idle jobs whose site list includes this site">Idle jobs that may run here</th><th data-sort="num" title="Idle jobs that may run only here">Only here</th></tr></thead>
+      <tbody>
+      {% for sname, data in sites %}
+      <tr><td><a href="/prodview/site/{{ sname }}">{{ sname }}</a></td><td>{{ data.get('Running', 0)|fmt }}</td><td>{{ data.get('CpusInUse', 0)|fmt }}</td><td>{{ data.get('MatchingIdle', 0)|fmt }}</td><td>{{ data.get('UniquePressure', 0)|fmt }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+    <p class="section-note">Counts include its special jobs (merge, cleanup, log collection).</p>
+  </div>
+  <div class="tab-pane" id="tab-sites-done">
+    <div class="table-scroll">
+    <table class="data-table sortable req-table" data-sort-default="3:desc">
+      <thead><tr><th>Site</th><th data-sort="num">Finished, 3 hours</th><th data-sort="num">Failed, 3 hours</th><th data-sort="num">Finished, 7 days</th><th data-sort="num">Failed, 7 days</th><th data-sort="num">Failure rate, 7 days</th><th data-sort="num">CPU efficiency, 7 days</th></tr></thead>
+      <tbody>
+      {% for sname, data in sites %}
+      {% set s3 = site_exit_codes.get(sname, {}).get('3h', {}) %}{% set s7 = site_exit_codes.get(sname, {}).get('7d', {}) %}
+      <tr><td><a href="/prodview/site/{{ sname }}">{{ sname }}</a></td><td>{{ s3.get('total', 0)|fmt }}</td>
+        <td>{% if s3.get('failures', 0) %}<a href="/prodview/failed?request={{ name }}&site={{ sname }}">{{ s3.failures|fmt }}</a>{% else %}0{% endif %}</td>
+        <td>{{ s7.get('total', 0)|fmt }}</td>
+        <td>{% if s7.get('failures', 0) %}<a href="/prodview/failed?request={{ name }}&site={{ sname }}">{{ s7.failures|fmt }}</a>{% else %}0{% endif %}</td>
+        <td class="{% if s7.get('failure_rate', 0) > 0.05 %}warn{% endif %}">{% if s7.get('total', 0) %}{{ (s7.failure_rate * 100)|round(1) }}%{% endif %}</td>
+        <td>{% if s7.get('total', 0) %}{{ (s7.get('running_eff', 0) * 100)|round(1) }}%{% endif %}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+  </div>
+</section>
+{% endif %}
+
+<section class="req-section req-folded">
+  <details class="section req-fold" data-section="prodview_req_subtasks">
+    <summary><h2>Subtasks ({{ subtask_count }})</h2><span class="req-fold-sub">{{ main_subtask_count }} main; {{ subtask_count - main_subtask_count }} special (merge, cleanup, log collection), the special ones first in every queue</span></summary>
+    {% if wi.subtask_completions_since %}<p class="section-note">Finished jobs per subtask are counted since {{ wi.subtask_completions_since.replace('T', ' ').replace('Z', ' UTC') }}.</p>{% endif %}
+    <div class="table-scroll">
+    <table class="data-table sortable req-table" data-sort-default="4:desc">
+      <thead><tr><th>Subtask</th><th data-sort="num">Priority (JobPrio)</th><th data-sort="num">Running jobs</th><th data-sort="num">Idle jobs</th><th data-sort="num">Running cores</th><th data-sort="num">Idle cores</th><th data-sort="num">Finished, 7 days</th><th data-sort="num">Failure rate, 7 days</th></tr></thead>
+      <tbody>
+      {% for st_name, st_data in subtasks.items() if not st_name.startswith('_') %}
+      {% set comp7 = st_data.get('_completion', {}).get('7d', {}) %}
+      {% set short_st = st_name.replace('/' + name + '/', '') if ('/' + name + '/') in st_name else st_name %}
+      <tr><td title="{{ st_name }}"><a href="/prodview/request/{{ name }}/subtask/{{ short_st }}">{{ short_st }}</a></td>
+        <td>{{ st_data.get('_prio', '') or ''|fmt }}</td><td>{{ st_data.get('Running', 0)|fmt }}</td><td>{{ st_data.get('MatchingIdle', 0)|fmt }}</td>
+        <td>{{ st_data.get('CpusInUse', 0)|fmt }}</td><td>{{ st_data.get('CpusPending', 0)|fmt }}</td><td>{{ comp7.get('total', 0)|fmt }}</td>
+        <td class="{% if comp7.get('failure_rate', 0) > 0.05 %}warn{% endif %}">{% if comp7.get('total') %}{{ (comp7.get('failure_rate', 0) * 100)|round(1) }}%{% endif %}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+  </details>
+
+  {% if jh.get('memory') or jh.get('held') %}
+  {% set m0 = jh.memory[0] if jh.get('memory') else None %}
+  <details class="section req-fold" data-section="prodview_req_health" id="job-health">
+    <summary><h2>Memory used and held jobs</h2><span class="req-fold-sub">{% if m0 %}Main jobs: 95% use at most {{ m0.used_pct_p95_at_most if m0.used_pct_p95_at_most is not none else '>300' }}% of their {{ (m0.asked_mb / 1000)|round(1) }} GB; the most any used is {{ (m0.get('peak_mb_running_ever', 0) / 1000)|round(1) }} GB{% if m0.get('finished', {}).get('used_over_asked') %}; {{ m0.finished.used_over_asked|fmt }} finished jobs used more than they asked{% endif %}{% endif %}{% if jh.get('held') %}; {{ jh.held.jobs|fmt }} jobs held{% endif %}</span></summary>
+    {% if jh.get('held') %}
+    <table class="data-table compact req-table">
+      <thead><tr><th>Hold code</th><th data-sort="num">Jobs</th><th>One job's hold reason</th></tr></thead>
+      <tbody>{% for h in jh.held.by_hold_code %}<tr><td>{{ h.code }}</td><td>{{ h.jobs|fmt }}</td><td>{{ h.example_reason }}</td></tr>{% endfor %}</tbody>
+    </table>
+    {% endif %}
+    {% if jh.get('memory') %}
+    <div class="table-scroll">
+    <table class="data-table compact sortable">
+      <thead><tr><th>Subtask</th><th data-sort="num">Asked (MB)</th><th data-sort="num">Running</th><th data-sort="num">Used, average</th><th data-sort="num">Median at most</th><th data-sort="num">95% at most</th><th data-sort="num">Most now</th><th data-sort="num">Most ever</th><th data-sort="num">Finished</th><th data-sort="num">Finished, most</th><th data-sort="num">Used more than asked</th></tr></thead>
+      <tbody>
+      {% for m in jh.memory %}
+      {% set fin = m.get('finished', {}) %}
+      <tr><td>{{ m.subtask }}</td><td>{{ m.asked_mb|fmt }}</td><td>{{ m.get('running', 0)|fmt }}</td><td>{{ m.get('used_mb_avg', '')|fmt }}</td>
+      <td>{% if m.get('used_pct_median_at_most') is not none and 'used_pct_median_at_most' in m %}{{ m.used_pct_median_at_most }}%{% elif 'running_measured' in m %}&gt;300%{% endif %}</td>
+      <td class="{% if m.get('used_pct_p95_at_most') is none and 'running_measured' in m %}warn{% endif %}">{% if m.get('used_pct_p95_at_most') is not none %}{{ m.used_pct_p95_at_most }}%{% elif 'running_measured' in m %}&gt;300%{% endif %}</td>
+      <td>{{ m.get('used_mb_max', '')|fmt }}</td><td>{{ m.get('peak_mb_running_ever', '')|fmt }}</td>
+      <td>{{ fin.get('jobs', '')|fmt }}</td><td>{{ fin.get('used_mb_max', '')|fmt }}</td><td class="{% if fin.get('used_over_asked') %}warn{% endif %}">{{ fin.get('used_over_asked', '')|fmt }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+    <p class="section-note">Memory used is HTCondor's ResidentSetSize_RAW, the most each job used so far; median and 95th percentile of used/asked in steps of 10%{% if jh.finished_counted_since %}; finished jobs counted since {{ jh.finished_counted_since.replace('T', ' ').replace('Z', ' UTC') }}{% endif %}. A job that uses more than it asks is killed: compare the peaks, not the averages.</p>
+    {% endif %}
+  </details>
+  {% endif %}
+
+  {% if metadata %}
+  {% set releases = (metadata.get('CMSSW_Versions') or '').split(',')|unique|list %}
+  {% set site_list = (metadata.get('DESIRED_Sites') or '').split(',') if metadata.get('DESIRED_Sites') else [] %}
+  <details class="section req-fold" data-section="prodview_req_metadata">
+    <summary><h2>Request details</h2><span class="req-fold-sub">{% if steps %}{{ steps|length }} step{{ 's' if steps|length > 1 }}; {% endif %}{{ releases|join(' and ') }}; {{ ((metadata.get('OriginalMemory') or 0) / 1000)|round(1) }} GB memory, {{ ((metadata.get('RequestDisk') or 0) / 1000000)|round(1) }} GB disk, {{ ((metadata.get('OriginalMaxWallTimeMins') or 0) / 60)|round(1) }} h; {{ site_list|length }} sites</span></summary>
+    <table class="data-table compact">
+      <tbody>
+      <tr><th class="req-kv">Type</th><td>{{ metadata.get('CMS_JobType', '') }}, {{ metadata.get('CMS_RequestType', '') }}</td></tr>
+      {% if steps %}<tr><th class="req-kv">Campaigns, by step</th><td>{{ steps|join(', ') }}</td></tr>{% endif %}
+      <tr><th class="req-kv">Releases</th><td>{{ releases|join(', ') }}</td></tr>
+      <tr><th class="req-kv">Asked per job</th><td>{{ ((metadata.get('OriginalMemory') or 0) / 1000)|round(1) }} GB memory, {{ ((metadata.get('RequestDisk') or 0) / 1000000)|round(1) }} GB disk, {{ ((metadata.get('OriginalMaxWallTimeMins') or 0) / 60)|round(1) }} h wall time (its first step's jobs)</td></tr>
+      <tr><th class="req-kv">Sites ({{ site_list|length }})</th><td>{{ site_list|join(', ') }}</td></tr>
+      <tr><th class="req-kv">Submitted by</th><td>{{ metadata.get('Owner', '') }}</td></tr>
+      </tbody>
+    </table>
+  </details>
+  {% endif %}
+
+  <details class="section req-fold" data-section="prodview_req_sources">
+    <summary><h2>How gwmsmon gets these figures</h2><span class="req-fold-sub">Sources, periods and limits</span></summary>
+    <ul class="section-note">
+      <li>Running and idle jobs: the schedds' queues, every cycle (about 5 minutes); main jobs apart from special jobs (merge, cleanup, log collection: JobPrio of 10,000,000 and more).</li>
+      <li>Finished jobs: the schedds' history and the completed jobs still in their queues; failure by the WMCore or CMSSW exit code.{% if wi.subtask_completions_since %} Per-subtask counts since {{ wi.subtask_completions_since.replace('T', ' ').replace('Z', ' UTC') }}.{% endif %}</li>
+      {% if why %}<li>Why it does not run more: one idle job per configuration matched against every slot gwmsmon can read (the global and CERN pools; not HEPCloud's nor the volunteer pool), every 30 minutes; snapshot {{ why.as_of.replace('T', ' ').replace('Z', ' UTC') }}. Fair share: the tiers' negotiators' own report. Queue order: JobPrio, then PostJobPrio1 (minus the number of sites), then PostJobPrio2 (minus the agent's task id).</li>{% endif %}
+      <li>Memory: HTCondor's ResidentSetSize_RAW of the running and finished jobs.</li>
+    </ul>
+  </details>
+</section>
+{% endblock %}

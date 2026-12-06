@@ -832,7 +832,10 @@ FINISH_NOTE = (
     "finish: the request's main jobs now in the pool (idle and running) "
     "against its main jobs completed over the last 3 and 24 hours, failed "
     "ones included; hours_to_finish_at_*_pace is how long the jobs in the "
-    "pool would take at that pace. It knows nothing of work the agents "
+    "pool would take at that pace; hours_to_finish_at_running_now uses the "
+    "24-hour pace scaled by the main cores running now against their mean "
+    "over those hours (last_24h). last_24h: main running and idle cores "
+    "now, the most and the least over 24 hours, with when. It knows nothing of work the agents "
     "have not submitted yet (WMStats), and a request that just started "
     "or was held back shows a slow pace.")
 HEALTH_NOTE = (
@@ -956,10 +959,30 @@ def _covered(totals, hours):
     return max(min(full, (now - since) / 3600), 1 / 6)
 
 
-def _finish(completions, main_subtasks, jobs_in_pool, totals=None):
+def _last_day(samples, now):
+    """Its main jobs' running and idle cores over the last 24 hours: now,
+    the most and the least (with when), the mean of the samples."""
+    day = [(t, _main_cores(v)) for t, v in samples
+           if now - 86400 <= t <= now]
+    if not day:
+        return None
+    out = {"since": _iso(day[0][0])}
+    for i, k in ((0, "running_cores"), (1, "idle_cores")):
+        hi = max(day, key=lambda x: x[1][i])
+        lo = min(day, key=lambda x: x[1][i])
+        out[k] = {"now": day[-1][1][i], "most": hi[1][i], "most_at": _iso(hi[0]),
+                  "least": lo[1][i], "least_at": _iso(lo[0])}
+    out["running_cores_mean"] = round(sum(x[1][0] for x in day) / len(day))
+    return out
+
+
+def _finish(completions, main_subtasks, jobs_in_pool, totals=None,
+            running=None):
     """When the request's jobs in the pool would be done at its recent
     pace (M9): main jobs completed over 3 and 24 hours, or over the time
-    counted when a window is not filled yet."""
+    counted when a window is not filled yet; and at the pace it runs now:
+    the 24-hour pace scaled by its running cores now against their mean
+    over those 24 hours (running = (now, mean))."""
     out = {"main_jobs_in_pool": jobs_in_pool}
     for w, hours in (("3h", 3), ("24h", 24)):
         done = sum(completions.get(st, {}).get("_completion", {})
@@ -971,6 +994,11 @@ def _finish(completions, main_subtasks, jobs_in_pool, totals=None):
         rate = done / covered
         out[f"per_hour_{w}"] = round(rate, 1)
         out[f"hours_to_finish_at_{w}_pace"] = (
+            round(jobs_in_pool / rate, 1) if rate and jobs_in_pool else None)
+    if running and running[1]:
+        rate = out["per_hour_24h"] * running[0] / running[1]
+        out["per_hour_running_now"] = round(rate, 1)
+        out["hours_to_finish_at_running_now"] = (
             round(jobs_in_pool / rate, 1) if rate and jobs_in_pool else None)
     return out
 
@@ -1471,9 +1499,12 @@ def workflow(files, base, name, hours=24):
         notes.append("request_info is from the first job gwmsmon saw, "
                      "possibly a special job; job_configurations are per "
                      "subtask.")
-    idle_since, _ = _waiting_since(
-        _samples(files.series("request:" + name), _REQUEST_KEYS), 1.0, now)
+    req_samples = _samples(files.series("request:" + name), _REQUEST_KEYS)
+    idle_since, _ = _waiting_since(req_samples, 1.0, now)
     out["idle_since"] = _iso(idle_since) if idle_since else None
+    day = _last_day(req_samples, now)
+    if day:
+        out["last_24h"] = day
     # why_idle and a reason only while main jobs are idle: the job's
     # snapshot can be 30 minutes older than the jobs that since started
     idle_now = in_queue and r["main"]["MatchingIdle"]
@@ -1506,7 +1537,10 @@ def workflow(files, base, name, hours=24):
     if in_queue:
         out["finish"] = _finish(completions, main_subtasks,
                                 r["main"]["MatchingIdle"]
-                                + r["main"]["Running"], totals)
+                                + r["main"]["Running"], totals,
+                                running=(r["main"]["CpusInUse"],
+                                         (day or {}).get(
+                                             "running_cores_mean")))
         if _covered(totals, 168) < 168:
             out["subtask_completions_since"] = _iso(
                 totals["counting_since"]["subtask_completions"])
@@ -2432,6 +2466,13 @@ def _overview_factory(files, base):
     return out
 
 
+def _request_schedds(files, name):
+    """The schedds holding a request's jobs, from schedd_queue.json."""
+    data = files.load("schedd_queue.json", required=False, cache=True) or {}
+    return sorted(sd for sd, reqs in data.get("schedds", {}).items()
+                  if name in reqs)
+
+
 REQUEST_SECTIONS = ("why_idle", "health", "configurations", "sites",
                     "failures", "history")
 
@@ -2465,6 +2506,19 @@ def _production_request(files, base, name, sections):
         # completion (kept until 30 days without one)
         out["efficiency"]["lifetime"]["since"] = (
             _iso(lt["since"]) if lt.get("since") else None)
+    if out.get("main_jobs", {}).get("idle_jobs"):
+        q = _request_queue(files, name, _request_schedds(files, name))
+        if q:
+            out["schedd_queue"] = q
+            notes.append(
+                "schedd_queue: where its idle jobs stand in each of its "
+                "schedds' queues, row by row (the most idle first; its "
+                "special jobs rank apart from its main jobs): HTCondor's "
+                "queue keys, the idle jobs of other requests ranked ahead "
+                "(all, and of the same cores, memory and disk), the "
+                "largest of those of the same shape. "
+                "schedd(name, include='queue') gives the whole queue. "
+                + QUEUE_NOTE)
     why = out.get("why_idle")
     if why and "why_idle" not in sections:
         c = max(why["configurations"], key=lambda c: c["idle_jobs"] or 0) \
@@ -2474,8 +2528,8 @@ def _production_request(files, base, name, sections):
                 "configurations"]),
             "largest": {k: c.get(k) for k in (
                 "subtask", "cores", "memory_mb", "walltime_min", "idle_jobs",
-                "slots_fit", "slots_fit_free", "pilots_could_fit",
-                "pilots_at_sites", "rules_out_most")},
+                "free_jobs", "slots_fit_free", "slots_fit_busy",
+                "pilots_could_fit", "pilots_at_sites", "rules_out_most")},
             "more": "include='why_idle': every configuration, the slots "
                     "and pilots that fit by site, what rules them out, "
                     "what runs there, the schedds, history and what-ifs"}
@@ -2770,7 +2824,107 @@ def _site_factory(files, base, name):
     return out
 
 
-def schedd(files, base, name):
+QUEUE_LISTED = 40
+QUEUE_NOTE = (
+    "queue: the schedd's idle production jobs by request and subtask, in "
+    "HTCondor's queue order: JobPrio, then PostJobPrio1, then PostJobPrio2, "
+    "higher first (ties here by the oldest idle job). WMCore sets JobPrio "
+    "from the request's priority (special jobs 10,000,000 times more), "
+    "PostJobPrio1 to minus the job's number of sites and PostJobPrio2 to "
+    "minus the agent's task id (an older task in that agent first). The "
+    "negotiator takes a schedd's jobs in this order, for each submitter; "
+    "a job is offered a slot only if it fits it (cores, memory, disk, "
+    "sites). idle_jobs_ahead: idle jobs of the rows ranked ahead; "
+    "running_jobs: the row's jobs running now. Facts, not a reason: "
+    "gwmsmon draws no conclusion from them.")
+
+
+def _queue(files, schedd):
+    """The schedd's idle production jobs in HTCondor's queue order, as
+    rows with the idle jobs ranked ahead of each; None without data."""
+    data = files.load("schedd_queue.json", required=False, cache=True)
+    if data is None:
+        return None
+    rows = []
+    for req, subtasks in (data.get("schedds", {}).get(schedd) or {}).items():
+        for st, keys in subtasks.items():
+            for key, v in keys.items():
+                if not v.get("IdleJobs"):
+                    continue
+                prio, p1, p2, cores, mem, disk, nsites = (
+                    int(x) for x in key.split("|"))
+                prefix = "/" + req + "/"
+                rows.append({
+                    "request": req,
+                    "subtask": st[len(prefix):] if st.startswith(prefix)
+                    else st,
+                    "job_prio": prio, "post_job_prio1": p1,
+                    "post_job_prio2": p2, "cores": cores, "memory_mb": mem,
+                    "disk_kb": disk, "sites": nsites,
+                    "idle_jobs": v["IdleJobs"],
+                    "idle_cores": v.get("IdleCores", 0),
+                    "running_jobs": v.get("RunningJobs", 0),
+                    "oldest_idle": _iso(v["OldestIdleQDate"])
+                    if v.get("OldestIdleQDate") else None,
+                    "_qdate": v.get("OldestIdleQDate") or 0})
+    rows.sort(key=lambda r: (-r["job_prio"], -r["post_job_prio1"],
+                             -r["post_job_prio2"], r["_qdate"]))
+    ahead = 0
+    for i, r in enumerate(rows):
+        same = (i and (rows[i - 1]["job_prio"], rows[i - 1]["post_job_prio1"],
+                       rows[i - 1]["post_job_prio2"])
+                == (r["job_prio"], r["post_job_prio1"], r["post_job_prio2"]))
+        if not same:
+            r["idle_jobs_ahead"] = ahead
+        else:   # equal keys: ranked together
+            r["idle_jobs_ahead"] = rows[i - 1]["idle_jobs_ahead"]
+        ahead += r["idle_jobs"]
+    for r in rows:
+        r.pop("_qdate")
+    return rows
+
+
+def _request_queue(files, name, schedds):
+    """Where the request's idle jobs stand in each of its schedds'
+    queues, row by row (its main jobs and its special jobs rank
+    differently): the idle jobs of other requests ranked ahead of the
+    row, all of them and those of the same cores, memory and disk, and
+    the largest of them."""
+    def key(r):
+        return (r["job_prio"], r["post_job_prio1"], r["post_job_prio2"])
+    out = []
+    for sd in schedds:
+        rows = _queue(files, sd)
+        if not rows:
+            continue
+        mine = sorted((r for r in rows if r["request"] == name),
+                      key=lambda r: -r["idle_jobs"])
+        if not mine:
+            continue
+        standing = []
+        for r in mine[:5]:
+            ahead = [o for o in rows if o["request"] != name
+                     and key(o) > key(r)]
+            shape = (r["cores"], r["memory_mb"], r["disk_kb"])
+            same = [o for o in ahead
+                    if (o["cores"], o["memory_mb"], o["disk_kb"]) == shape]
+            standing.append(dict(
+                {k: r[k] for k in (
+                    "subtask", "job_prio", "post_job_prio1",
+                    "post_job_prio2", "cores", "memory_mb", "disk_kb",
+                    "sites", "idle_jobs", "running_jobs", "oldest_idle")},
+                idle_jobs_of_others_ahead=sum(o["idle_jobs"] for o in ahead),
+                idle_jobs_of_others_ahead_same_shape=sum(
+                    o["idle_jobs"] for o in same),
+                largest_ahead_same_shape=[{k: o[k] for k in (
+                    "request", "subtask", "job_prio", "post_job_prio1",
+                    "post_job_prio2", "sites", "idle_jobs", "running_jobs")}
+                    for o in sorted(same, key=lambda o: -o["idle_jobs"])[:3]]))
+        out.append({"schedd": sd, "its_rows": standing})
+    return out
+
+
+def schedd(files, base, name, include=""):
     """One schedd (access point): its health, limits and jobs."""
     _check_entity(name, "schedd")       # CRAB schedds are crab3@host
     summary = files.view("poolview", "summary.json") or {}
@@ -2817,6 +2971,19 @@ def schedd(files, base, name):
                  "HoldReasonCode; long_idle: idle jobs queued over an hour "
                  "ago (QDate); "
                  "gwmsmon_queries_last_cycle: what gwmsmon asked of it.")
+    asked = _include(include, ("queue",))
+    if "queue" in asked:
+        rows = _queue(files, name)
+        if rows is None:
+            notes.append("queue: not recorded yet (schedd_queue.json).")
+        else:
+            out["queue"] = rows[:QUEUE_LISTED]
+            if len(rows) > QUEUE_LISTED:
+                out["queue_rows_not_listed"] = len(rows) - QUEUE_LISTED
+            notes.append(QUEUE_NOTE)
+    else:
+        notes.append("include='queue' adds its idle production jobs in "
+                     "HTCondor's queue order.")
     out["notes"] = notes
     return out
 
@@ -3620,11 +3787,20 @@ TOOLS = [
             "(MaxJobsRunning) and how close it is, its duty cycle and "
             "file-transfer queues, held jobs by hold code, service jobs "
             "(DAGMan and others), the tasks with most jobs, and what "
-            "gwmsmon asked of it."),
+            "gwmsmon asked of it; include='queue' its idle production "
+            "jobs in HTCondor's queue order."),
         "inputSchema": {
             "type": "object",
-            "properties": {"name": {"type": "string",
-                                    "description": "The schedd's name."}},
+            "properties": {
+                "name": {"type": "string",
+                         "description": "The schedd's name."},
+                "include": {"type": "string", "default": "",
+                            "description": "queue: its idle production "
+                                           "jobs by request in HTCondor's "
+                                           "queue order (JobPrio, "
+                                           "PostJobPrio1, PostJobPrio2), "
+                                           "with the idle jobs ranked ahead "
+                                           "of each."}},
             "required": ["name"], "additionalProperties": False},
         "handler": schedd,
     },

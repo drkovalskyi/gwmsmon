@@ -380,7 +380,7 @@ def _reset_worker_signals():
 _FIRST_ONLY_INT_KEYS = frozenset({"WallTime", "Memory", "Cpus"})
 # Keys whose int value should be merged with min() — used for
 # job-priority tracking ("_min" = lowest priority seen across workers).
-_MIN_INT_KEYS = frozenset({"_min"})
+_MIN_INT_KEYS = frozenset({"_min", "OldestIdleQDate"})
 # ... and with max(): the most memory a job used (_job_health)
 _MAX_INT_KEYS = frozenset({"used_mb_max"})
 
@@ -442,6 +442,33 @@ def _account_label(view, job, status, cpus, label):
                 by_tier[t] = by_tier.get(t, 0) + cpus
     elif status == 5:
         a["Held"] = a.get("Held", 0) + 1
+
+
+def _queue_int(v):
+    return int(v) if isinstance(v, (int, float)) and not isinstance(
+        v, bool) else 0
+
+
+def _schedd_queue(view, job, status, cpus, request, subtask, schedd,
+                  n_sites):
+    """A job under its schedd, request and subtask, by HTCondor's queue
+    keys (JobPrio, PostJobPrio1, PostJobPrio2) and shape (cores, memory,
+    disk, number of sites): idle and running jobs, the idle cores, the
+    oldest idle job's queue time."""
+    key = "|".join(str(x) for x in (
+        _queue_int(job.get("JobPrio")), _queue_int(job.get("PostJobPrio1")),
+        _queue_int(job.get("PostJobPrio2")), cpus,
+        _queue_int(job.get("OriginalMemory")),
+        _queue_int(job.get("RequestDisk")), n_sites))
+    q = _ensure(view, "schedd_queue", schedd, request, subtask, key)
+    if status == 1:
+        q["IdleJobs"] = q.get("IdleJobs", 0) + 1
+        q["IdleCores"] = q.get("IdleCores", 0) + cpus
+        qd = _queue_int(job.get("QDate"))
+        if qd and qd < q.get("OldestIdleQDate", qd + 1):
+            q["OldestIdleQDate"] = qd
+    else:
+        q["RunningJobs"] = q.get("RunningJobs", 0) + 1
 
 
 def _rss(job):
@@ -1079,6 +1106,13 @@ class State:
                 if unique_site:
                     ss.setdefault("UniquePressure", 0)
                     ss["UniquePressure"] += 1
+
+        # The schedd's queue: its jobs by request, subtask, queue keys and
+        # shape, so an agent can see which idle jobs rank ahead of which
+        # (the MCP's schedd(include='queue')); facts, no judgement here
+        if status in (1, 2):
+            _schedd_queue(view, job, status, cpus, request, subtask,
+                          schedd_name, len(desired_sites_list or ()))
 
         # Per-subtask debug breakdown: group by unique job config
         walltime = str(job.get("OriginalMaxWallTimeMins", 0))
@@ -3484,6 +3518,11 @@ class State:
                 _atomic_json(os.path.join(basedir, "site_priorities.json"),
                              {"updated": self.updated, "sites": sp_out})
                 self._flush_health(basedir, view_data)
+                _atomic_json(os.path.join(basedir, "schedd_queue.json"), {
+                    "updated": self.updated,
+                    "keys": ["JobPrio", "PostJobPrio1", "PostJobPrio2",
+                             "cores", "memory_mb", "disk_kb", "sites"],
+                    "schedds": view_data.get("schedd_queue", {})})
             _atomic_json(os.path.join(basedir, "summary.json"), summary_out)
 
             # Fairshare JSON for globalview

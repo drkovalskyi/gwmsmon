@@ -1,0 +1,103 @@
+{# A request's why-idle configurations in detail (request_prod.html):
+   each configuration's slots, pilots, what rules them out, what runs at
+   the fitting sites, what-ifs and its history while it waited. #}
+{% from "_reason.html" import reason_points %}
+  <p class="section-note">Slot snapshot {{ why.as_of }} ({{ (why.age_seconds / 60)|round|int }} min ago), every 30 minutes: for each configuration of the idle main jobs, one of its idle jobs matched against every slot gwmsmon can read (the global pool and the CERN pool; not HEPCloud's nor the volunteer pool), by HTCondor's own matching (the job's Requirements and the pilot's START). Free capacity is counted in jobs of its shape; busy slots of its shape are not room.</p>
+  {% for c in why.configurations %}
+  {% set sl = wf_info.site_lists.get(c.sites, []) %}
+  <div class="why-config">
+    <h3>Configuration {{ loop.index }}: {{ c.cores }} cores, {{ (c.memory_mb / 1000)|round(1) }} GB memory, {{ (c.disk_kb / 1000000)|round(1) }} GB disk, {{ (c.walltime_min / 60)|round(1) }} h &mdash; {{ c.idle_jobs|fmt }} idle, {{ c.running_jobs|fmt }} running</h3>
+    {% if c.reason and why.configurations|length > 1 %}<div class="why-reason"><b>{{ c.reason.title }}</b>{{ reason_points(c.reason) }}</div>{% endif %}
+    <div class="stats-row">
+      <div class="stat" title="Jobs of its shape the free slots it fits hold"><div class="stat-value {% if not c.free_jobs %}warn{% endif %}">{{ c.free_jobs|fmt }}</div><div class="stat-label">Free capacity, jobs ({{ c.slots_fit_free|fmt }} slots)</div></div>
+      <div class="stat" title="Slots of its shape running other jobs"><div class="stat-value">{{ c.slots_fit_busy|fmt }}</div><div class="stat-label">Busy slots of its shape</div></div>
+      <div class="stat" title="Pilots at its sites that could take it once empty: attribute checks and HTCondor's own matching"><div class="stat-value">{{ c.pilots_could_fit|fmt }} / {{ c.pilots_at_sites|fmt }}</div><div class="stat-label">Pilots that could take it</div></div>
+      {% if c.pilots_refused_by_matching %}<div class="stat"><div class="stat-value">{{ c.pilots_refused_by_matching|fmt }}</div><div class="stat-label">Pilots refused by HTCondor's matching</div></div>{% endif %}
+      {% if c.rules_out_most and c.rules_out_most.pilots >= 0.1 * c.pilots_at_sites %}<div class="stat"><div class="stat-value">{{ c.rules_out_most.requirement }}</div><div class="stat-label">Rules out most pilots ({{ c.rules_out_most.pilots|fmt }})</div></div>{% endif %}
+      {% if c.competing_idle_jobs %}<div class="stat" title="Idle jobs of other requests at the same or a higher priority that fit free slots at the same sites"><div class="stat-value">{{ c.competing_idle_jobs|fmt }}</div><div class="stat-label">Others compete for the free capacity</div></div>{% endif %}
+      {% if c.fair_share and c.fair_share.stopped_at %}<div class="stat" title="The tiers whose negotiator stopped {{ c.fair_share.group }} at its fair share in its last cycle"><div class="stat-value">{{ c.fair_share.stopped_at|join(', ') }}</div><div class="stat-label">Fair share stopped {{ c.fair_share.group }}</div></div>{% endif %}
+      <div class="stat" title="Slots that pass the attribute checks but that HTCondor's matching refuses: the pilot's START (pilots reserved to a group, for one) or the job's own Requirements"><div class="stat-value">{{ c.rejected_by_matching|fmt }}</div><div class="stat-label">Refused by HTCondor's matching</div></div>
+      {% if c.unchecked %}<div class="stat"><div class="stat-value">{{ c.unchecked|fmt }}</div><div class="stat-label">Unchecked slots</div></div>{% endif %}
+    </div>
+    <div class="why-grid">
+      <div>
+        <h4>What rules slots out, at its {{ sl|length }} sites</h4>
+        <table class="data-table compact req-table">
+          <thead><tr><th>Requirement</th><th data-sort="num" title="Slots as they are now: dynamic slots busy with jobs of another size fail cores">Slots now</th><th data-sort="num" title="Pilots, each by its largest slot, whatever runs on them: total cores, memory, disk">Pilots for good</th></tr></thead>
+          <tbody>
+          {% for k, label in [('cores', 'Cores'), ('memory', 'Memory'), ('disk', 'Disk'), ('walltime', 'Wall time before pilot ends'), ('retiring', 'Pilot retiring'), ('draining', 'Node draining')] %}
+          <tr><td>{{ label }}</td><td>{{ c.ruled_out_at_sites.get(k, 0)|fmt }}</td><td>{{ c.pilots_ruled_out.get(k, 0)|fmt }}</td></tr>
+          {% endfor %}
+          <tr style="color:var(--text-muted)"><td>Slots / pilots at its sites</td><td>{{ c.slots_at_sites|fmt }}</td><td>{{ c.pilots_at_sites|fmt }}</td></tr>
+          </tbody>
+        </table>
+      </div>
+      {% set run = c.get('cores_running_at_fitting_sites') %}
+      {% if run %}
+      <div>
+        <h4>Running at the sites with fitting slots</h4>
+        <table class="data-table compact req-table">
+          <thead><tr><th>Work</th><th data-sort="num">Cores</th></tr></thead>
+          <tbody>
+          {% for k, label in [('higher_priority_production', 'Production, higher priority'), ('same_priority_others_production', 'Production, same priority, others'), ('this_request_production', 'This request'), ('lower_priority_production', 'Production, lower priority'), ('special_jobs_production', 'Special jobs (any request)'), ('analysis', 'Analysis'), ('tier0', 'Tier-0')] %}
+          <tr><td>{{ label }}</td><td>{{ run.get(k, 0)|fmt }}</td></tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% endif %}
+      <div>
+        <h4>Fitting slots by site</h4>
+        <table class="data-table compact req-table">
+          <thead><tr><th>Site</th><th data-sort="num">Fit</th><th data-sort="num">Free</th></tr></thead>
+          <tbody>
+          {% for site, f in c.fit_by_site.items() %}
+          <tr><td><a href="/prodview/site/{{ site }}">{{ site }}</a></td><td>{{ f.slots|fmt }}</td><td>{{ f.free|fmt }}</td></tr>
+          {% endfor %}
+          {% if c.fit_sites_not_listed %}<tr style="color:var(--text-muted)"><td colspan="3">{{ c.fit_sites_not_listed }} more sites</td></tr>{% endif %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <table class="data-table compact why-facts">
+      <tbody>
+      {% if c.sites_without_slots %}<tr><td>No slots in the pool</td><td>{{ c.sites_without_slots|join(', ') }}</td></tr>{% endif %}
+      {% if c.sites_not_visible %}<tr><td>Slots not visible to gwmsmon</td><td>{{ c.sites_not_visible|join(', ') }} (production runs there; their pool's collector does not answer)</td></tr>{% endif %}
+      <tr><td>Sites ({{ sl|length }})</td><td>{{ sl|join(', ') }}</td></tr>
+      <tr><td>Subtask</td><td>{{ c.subtask }}</td></tr>
+      <tr><td>Schedds</td><td>{% for n in c.schedds %}{% set st = (c.schedds_state or {}).get(n) %}{{ n }}{% if st %} ({{ st.running_jobs|fmt }} of {{ st.max_jobs_running|fmt }} jobs running, duty cycle {{ (100 * st.duty_cycle)|round|int }}%, {{ st.waiting_to_send_input|fmt }} waiting to send input){% endif %}{% if not loop.last %}; {% endif %}{% endfor %}</td></tr>
+      {% if c.pilots_at_its_sites %}<tr><td>Pilots at its sites</td><td>{{ c.pilots_at_its_sites.running|fmt }} running, {{ c.pilots_at_its_sites.queued|fmt }} queued, {{ c.pilots_at_its_sites.held|fmt }} held ({{ c.pilots_at_its_sites['from'] }} only)</td></tr>{% endif %}
+      <tr><td>Job matched</td><td>{{ c.job }}</td></tr>
+      </tbody>
+    </table>
+    <div class="why-grid">
+    {% set wi = c.get('what_if') %}
+    {% if wi %}
+      <div>
+        <h4>What if</h4>
+        <table class="data-table compact req-table">
+          <thead><tr><th>Change</th><th data-sort="num" title="By the attribute checks: dynamic slots count only at the job's exact size, so for fewer cores compare the free slots and pilots">Slots fit</th><th data-sort="num">More free</th><th data-sort="num">More pilots</th></tr></thead>
+          <tbody>
+          <tr style="color:var(--text-muted)"><td>As it is (attribute checks)</td><td>{{ wi.attribute_checks_now.slots_fit|fmt }}</td><td>{{ wi.attribute_checks_now.slots_fit_free|fmt }} free</td><td>{{ wi.attribute_checks_now.pilots_could_fit|fmt }}</td></tr>
+          {% for v in wi.variants %}<tr><td>{{ v.change }}</td><td>{{ v.slots_fit|fmt }}</td><td>{{ '%+d'|format(v.more_slots_fit_free) }}</td><td>{{ '%+d'|format(v.more_pilots_could_fit) }}</td></tr>{% endfor %}
+          {% if wi.more_sites %}<tr><td title="Pilots at sites not in its list that could take it, from the pilot inventory of the whole pool">Every site{% if wi.more_sites.by_site %}: {% for st, v in wi.more_sites.by_site.items() %}{% if loop.index <= 3 %}{{ st }} ({{ v.pilots|fmt }}){% if loop.index < 3 and not loop.last %}, {% endif %}{% endif %}{% endfor %}{% endif %}</td><td>{{ wi.more_sites.sites }} sites</td><td>{{ '%+d'|format(wi.more_sites.with_room_free_now) }}</td><td>{{ '%+d'|format(wi.more_sites.pilots_could_fit) }}</td></tr>{% endif %}
+          </tbody>
+        </table>
+      </div>
+    {% endif %}
+    {% for h in (why.history or []) if h.subtask == c.subtask and h.cores == c.cores and h.memory_mb == c.memory_mb and h.walltime_min == c.walltime_min and h.sites == c.sites %}
+      <div>
+        <h4>While it waited (since {{ h.first_analysed }})</h4>
+        <table class="data-table compact req-table">
+          <thead><tr><th>Time (UTC)</th><th data-sort="num">Idle</th><th data-sort="num">Running</th><th data-sort="num">Free (jobs)</th><th data-sort="num">Free slots</th><th data-sort="num">Pilots fit</th></tr></thead>
+          <tbody>
+          {% set n = h.t|length %}
+          {% for i in range([0, n - 12]|max, n)|reverse %}<tr><td>{{ h.t[i][5:16]|replace('T', ' ') }}</td><td>{{ (h.idle_jobs[i] or 0)|fmt }}</td><td>{{ (h.running_jobs[i] or 0)|fmt }}</td><td>{% if h.free_jobs[i] is not none %}{{ h.free_jobs[i]|fmt }}{% endif %}</td><td>{{ (h.slots_fit_free[i] or 0)|fmt }}</td><td>{{ (h.pilots_could_fit[i] or 0)|fmt }}</td></tr>{% endfor %}
+          {% if n > 12 %}<tr style="color:var(--text-muted)"><td colspan="6">{{ n - 12 }} earlier points</td></tr>{% endif %}
+          </tbody>
+        </table>
+      </div>
+    {% endfor %}
+    </div>
+  </div>
+  {% endfor %}

@@ -464,3 +464,43 @@ ul.section-note li { margin: 4px 0; }
 .hide-details .reason-details { display: none; }
 .table-tools { display: flex; gap: 16px; align-items: center; margin-top: 12px; }
 .table-tools .toggle { font-size: 12px; user-select: none; cursor: pointer; }
+
+/* Production request page (proposal A, 2026-12-07): the state now and
+   what changed first, then why, finish, how jobs finish, sites; the rest
+   folded */
+.req-head { margin-bottom: 16px; }
+.req-crumb { font-size: 12px; color: var(--text-muted); margin: 0 0 4px; }
+.req-title-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; }
+.req-title { margin: 0; font-size: 22px; overflow-wrap: anywhere; flex: 1 1 auto; min-width: 0; }
+.req-button { font-size: 13px; padding: 4px 12px; border: 1px solid var(--border-mid); border-radius: 4px; color: var(--text-link); text-decoration: none; }
+.req-button:hover { background: var(--bg-row-hover); }
+.req-fullname { font-size: 12px; color: var(--text-muted); margin: 4px 0; overflow-wrap: anywhere; }
+.req-facts { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 0; }
+.req-badge { font-size: 12px; padding: 2px 8px; border-radius: 10px; background: var(--nav-bg); color: #fff; }
+.req-badge.muted { background: none; color: var(--text-sub); border: 1px solid var(--border-mid); }
+.req-tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 20px; }
+@media (max-width: 800px) { .req-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.req-tile { background: var(--bg-card); border-radius: 6px; padding: 10px 16px; box-shadow: 0 1px 3px var(--shadow); min-width: 0; }
+.req-tile .stat-value { font-size: 22px; }
+.req-tile-label { font-size: 13px; color: var(--text-sub); }
+.req-tile-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+.req-tile-sub.warn { color: var(--text-warn); }
+.req-section { margin-bottom: 28px; }
+.req-section > h2, .req-section-head h2 { font-size: 16px; margin: 0 0 8px; }
+.req-section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.req-section-head h2 { margin: 0; }
+.req-section-head .window-bar, .req-section-head .table-filter { margin: 0; }
+.req-change { font-size: 14px; margin: 0 0 8px; }
+.req-chart { width: 100%; max-width: none; }
+.req-facts-list { margin: 8px 0 12px; padding-left: 18px; max-width: 1100px; }
+.req-facts-list li { margin: 4px 0; font-size: 13px; }
+.req-fold { margin: 8px 0 0; border: 1px solid var(--border); border-radius: 4px; padding: 6px 12px; }
+.req-fold > summary h2 { display: inline; font-size: 14px; }
+.req-fold-sub { display: block; font-size: 12px; color: var(--text-muted); margin: 2px 0 0 18px; }
+.req-folded .req-fold + .req-fold { margin-top: 8px; }
+.req-two { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 20px; align-items: start; }
+@media (max-width: 1000px) { .req-two { grid-template-columns: minmax(0, 1fr); } }
+.req-charts { display: flex; flex-wrap: wrap; gap: 12px; }
+.req-h3 { font-size: 13px; color: var(--text-th); margin: 12px 0 6px; }
+.req-scroll-short { max-height: 320px; }
+th.req-kv { text-align: left; white-space: nowrap; color: var(--text-th); font-weight: 600; width: 1%; }

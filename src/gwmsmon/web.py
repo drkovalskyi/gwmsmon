@@ -9,6 +9,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import time
 
 from flask import (Flask, abort, render_template, redirect, request,
@@ -88,6 +89,16 @@ VIEWS = {
         "overview_only": True,
     },
 }
+
+
+_REQUEST_SHORT_RE = re.compile(r"^(?:.*?_task_)?(.+?)(?:__v\d+_T_\d+_\d+_\d+)?$")
+
+
+def request_short(name):
+    """A request's short name: cmsunified_task_X__v1_T_261130_203245_9477
+    is X (its PrepID), the name people use."""
+    m = _REQUEST_SHORT_RE.match(name or "")
+    return m.group(1) if m else name
 
 
 def _load_json(basedir, filename):
@@ -317,6 +328,7 @@ def create_app(config_path="/etc/gwmsmon.conf"):
     app.config["gwmsmon_cfg"] = cfg
 
     app.jinja_env.filters["fmt"] = _format_number
+    app.jinja_env.filters["request_short"] = request_short
     app.jinja_env.filters["utc"] = lambda t: time.strftime(
         "%Y-%m-%d %H:%M UTC" if time.time() - t > 86400 else "%H:%M UTC",
         time.gmtime(t))
@@ -1040,6 +1052,40 @@ def create_app(config_path="/etc/gwmsmon.conf"):
             ),
         )
 
+        if view == "prodview":
+            queue = (tools._request_queue(prod_tools, name,
+                                          tools._request_schedds(prod_tools,
+                                                                 name))
+                     if wf_info and (wf_info.get("main_jobs") or {}).get(
+                         "idle_jobs") else [])
+            chart_range = request.args.get("range", "daily")
+            if chart_range not in ("daily", "weekly", "monthly"):
+                chart_range = "daily"
+            return render_template(
+                "request_prod.html",
+                view=view,
+                view_cfg=VIEWS[view],
+                name=name,
+                short_name=request_short(name),
+                subtasks=subtasks,
+                subtask_count=sum(1 for k in subtasks
+                                  if not k.startswith("_")),
+                main_subtask_count=sum(
+                    1 for k, v in subtasks.items() if not k.startswith("_")
+                    and isinstance(v, dict) and (v.get("_prio") or 0)
+                    < tools.SPECIAL_JOB_PRIO),
+                req_totals=req_totals,
+                metadata=metadata,
+                exit_codes=exit_codes,
+                site_exit_codes=site_exit_codes,
+                sites=sorted_sites,
+                wf_info=wf_info,
+                queue=queue,
+                chart_range=chart_range,
+                updated=updated,
+                freshness=_freshness(updated),
+                updated_ts=updated,
+            )
         return render_template(
             "request.html",
             view=view,

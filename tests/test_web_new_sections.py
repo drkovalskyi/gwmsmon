@@ -66,10 +66,11 @@ def test_attention_tab(client):
 
 def test_request_page_finish_and_health(client):
     html = client.get("/prodview/request/HighReq").get_data(as_text=True)
-    assert 'id="finish"' in html and "Main jobs in the pool" in html
+    assert 'id="finish"' in html and "main jobs in the pool" in html
+    assert "at the pace it runs now" in html
     health = html.split('id="job-health"')[1]
     assert "memory usage exceeded" in health
-    assert "Memory used against asked" in health and "1,500" in health
+    assert "Memory used and held jobs" in health and "1,500" in health
 
 
 def test_site_page_pilots_and_free_cores(client):

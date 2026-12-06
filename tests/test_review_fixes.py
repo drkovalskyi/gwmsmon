@@ -146,3 +146,46 @@ def test_retiring_pilot_and_unread_collector():
     out = trends.free_cores({}, {}, now, missing=[
         {"collector": "vocms0824.cern.ch", "why": "query failed"}])
     assert out["collectors_not_read"][0]["collector"] == "vocms0824.cern.ch"
+
+
+def test_schedd_queue_order_for_agents(env):   # noqa: F811
+    """BTV-00034 (2026-12-06): on vocms0255, BTV-00036's jobs at the same
+    JobPrio and number of sites but an older agent task (PostJobPrio2)
+    ranked ahead of all of its jobs. gwmsmon gives the order and the
+    counts; agents draw the conclusion."""
+    from gwmsmon.state import State
+    from tests.test_mcp import _job
+    client, tmp = env
+
+    def job(req, p2, status, qdate):
+        return dict(_job(req, "Proc", 110000, status, 4, "T2_A,T2_B"),
+                    PostJobPrio1=-2, PostJobPrio2=p2, QDate=qdate,
+                    RequestDisk=7_000_000, OriginalMemory=8000,
+                    _schedd="vocms0255.cern.ch")
+    jobs = ([job("B36", -13792, 1, 2000)] * 3 + [job("B36", -13792, 2, 0)] * 5
+            + [job("B34", -13826, 1, 1000)] * 7)
+    s = State()
+    s.update(jobs, summary_ads={}, factory_data={})
+    from tests.test_state_aggregate import _make_cfg
+    (tmp / "x").mkdir()
+    cfg = _make_cfg(tmp / "x")
+    s.flush_snapshot(cfg)
+    q = json.load(open(tmp / "x" / "prodview" / "schedd_queue.json"))
+    (tmp / "prodview" / "schedd_queue.json").write_text(json.dumps(q))
+    pool = json.load(open(tmp / "poolview" / "summary.json"))
+    pool["schedds"]["vocms0255.cern.ch"] = dict(
+        next(iter(pool["schedds"].values())))
+    (tmp / "poolview" / "summary.json").write_text(json.dumps(pool))
+    out = _ok(client, "schedd", name="vocms0255.cern.ch", include="queue")
+    assert [(r["request"], r["idle_jobs"], r["idle_jobs_ahead"])
+            for r in out["queue"]] == [("B36", 3, 0), ("B34", 7, 3)]
+    assert out["queue"][0]["running_jobs"] == 5
+    assert out["queue"][1]["post_job_prio2"] == -13826
+    from gwmsmon.mcp import Files, _request_queue
+    rq = _request_queue(Files(str(tmp / "prodview")), "B34",
+                        ["vocms0255.cern.ch"])
+    row = rq[0]["its_rows"][0]
+    assert row["idle_jobs"] == 7
+    assert row["idle_jobs_of_others_ahead"] == 3
+    assert row["idle_jobs_of_others_ahead_same_shape"] == 3
+    assert row["largest_ahead_same_shape"][0]["request"] == "B36"

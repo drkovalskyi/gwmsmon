@@ -80,8 +80,8 @@ def test_overview_high_priority_idle(client):
     tab = html.split('id="tab-hpidle"')[1].split("end tab-hpidle")[0]
     assert "/prodview/request/HighReq#why-idle" in tab
     assert "Bottleneck Summary" in tab
-    assert "<b>Fitting slots full</b>" in tab
-    assert "<li>0 of 60 fitting slots free</li>" in tab   # one point a line
+    assert "<b>Fitting slots busy</b>" in tab
+    assert "<li>60 slots of its shape are busy, none free</li>" in tab
     assert 'id="hpidle-details-toggle" checked' in tab
     assert "prototype" not in html.lower()
     assert "LowReq" in tab                           # 85000: the default
@@ -92,7 +92,7 @@ def test_overview_high_priority_idle(client):
 
 def test_request_page_why_idle(client):
     html = client.get("/prodview/request/HighReq").get_data(as_text=True)
-    assert "Reason: Fitting slots full" in html
+    assert "Reason: Fitting slots busy" in html
     assert 'data-section="prodview_req_whyidle_details"' in html
     assert "Rules out most pilots (50)" in html
     assert "T2_B" in html.split("No slots in the pool")[1][:80]

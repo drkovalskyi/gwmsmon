@@ -5,20 +5,21 @@
 
 <div class="stats-row">
   <div class="stat">
-    <div class="stat-value">{{ group_totals.get('Running', 0)|fmt }}</div>
-    <div class="stat-label">Running Jobs</div>
-  </div>
-  <div class="stat">
-    <div class="stat-value">{{ group_totals.get('MatchingIdle', 0)|fmt }}</div>
-    <div class="stat-label">Idle Jobs</div>
-  </div>
-  <div class="stat">
     <div class="stat-value">{{ group_totals.get('CpusInUse', 0)|fmt }}</div>
-    <div class="stat-label">CPUs in Use</div>
+    <div class="stat-label">Cores running</div>
+    {% if outside_used %}<div class="stat-sub">{{ tier_total_row.used|fmt }} in the tiers, {{ outside_used|fmt }} outside them</div>{% endif %}
   </div>
   <div class="stat">
     <div class="stat-value">{{ group_totals.get('CpusPending', 0)|fmt }}</div>
-    <div class="stat-label">CPUs Pending</div>
+    <div class="stat-label">Cores pending</div>
+  </div>
+  <div class="stat">
+    <div class="stat-value">{{ group_totals.get('Running', 0)|fmt }}</div>
+    <div class="stat-label">Jobs running</div>
+  </div>
+  <div class="stat">
+    <div class="stat-value">{{ group_totals.get('MatchingIdle', 0)|fmt }}</div>
+    <div class="stat-label">Jobs idle</div>
   </div>
 </div>
 
@@ -29,64 +30,172 @@
 </div>
 
 <details class="section" open data-section="globalview_group_tiers">
-  <summary><h2>Resource usage by Tier</h2></summary>
-  <p style="color:var(--text-muted);font-size:0.9em;margin:0 0 8px 0">
-    Cores this group is using at each tier vs the tier's total capacity.
-    <strong>Expected</strong> is the share pure byquota would predict
-    (this group's ConfigQuota over the sum of demanding groups' at that
-    tier); <strong>Fulfillment</strong> is the actual share divided by
-    expected — &lt; 1 means underserved at that tier. Click a tier
-    name to drill into the per-group breakdown.
-  </p>
+  <summary><h2>Fair share by tier</h2></summary>
+  <p class="section-note"><strong>Allowed</strong>: the cores the tier's negotiator let {{ group_name }} use in the last round it negotiated (any of its users' limit ÷ that user's share); "—" when none of its users negotiated. Fair share: the share of the tier's cores the quotas promise this group when the groups that want more than their quotas share by quota. {% if outside_used %}Outside the tiers: HEPCloud and the volunteer site, where that fair share does not apply. {% endif %}A tier's name shows its accounting users below.</p>
   <table class="data-table compact">
     <thead><tr>
       <th>Tier</th>
-      <th data-sort="num">Cores Used</th>
-      <th data-sort="num">Tier Total</th>
-      <th data-sort="num">% of Tier</th>
-      <th data-sort="num">Expected</th>
-      <th data-sort="num">Fulfillment</th>
+      <th>Cores used</th>
+      <th>Allowed</th>
+      <th>Tier cores</th>
+      <th>Its share</th>
+      <th>Fair share</th>
+      <th>Its share / fair share</th>
     </tr></thead>
     <tbody>
     {% for row in tier_rows %}
     <tr>
-      <td><a href="/globalview/tier/{{ row.tier }}">{{ row.tier }}</a></td>
+      <td><a href="#acct-{{ row.tier }}" data-tab-link="acct-{{ row.tier }}">{{ row.tier }}</a></td>
       <td>{{ row.used|fmt }}</td>
+      <td>{% if allocation[row.tier] is none %}—{% else %}{{ allocation[row.tier]|fmt }}{% endif %}</td>
       <td>{{ row.tier_total|fmt }}</td>
       <td>{{ "%.2f%%"|format(row.pct) }}</td>
       <td>{% if row.expected_pct is none %}—{% else %}{{ "%.2f%%"|format(row.expected_pct) }}{% endif %}</td>
-      <td{% if row.fulfillment is not none and row.fulfillment < 0.85 %} style="color:#c0392b;font-weight:600"{% endif %}>
-        {% if row.fulfillment is none %}—{% else %}{{ "%.2f"|format(row.fulfillment) }}{% endif %}
-      </td>
+      <td>{% if row.fulfillment is none %}—{% else %}{{ "%.2f"|format(row.fulfillment) }}{% endif %}</td>
     </tr>
     {% endfor %}
+    {% if outside_used %}
+    <tr>
+      <td><a href="#acct-outside" data-tab-link="acct-outside">Outside the tiers</a></td>
+      <td>{{ outside_used|fmt }}</td>
+      <td>—</td>
+      <td>—</td>
+      <td>—</td>
+      <td>—</td>
+      <td>—</td>
+    </tr>
+    {% endif %}
     </tbody>
     <tfoot>
     <tr style="font-weight:600;border-top:2px solid var(--border)">
-      <td>Total</td>
+      <td>The four tiers</td>
       <td>{{ tier_total_row.used|fmt }}</td>
+      <td></td>
       <td>{{ tier_total_row.tier_total|fmt }}</td>
       <td>{{ "%.2f%%"|format(tier_total_row.pct) }}</td>
       <td>—</td>
-      <td>—</td>
+      <td></td>
     </tr>
     </tfoot>
   </table>
 </details>
 
-<details class="section" open data-section="globalview_group_users">
-  <summary><h2>Active Users ({{ users|length }})</h2></summary>
+{% macro order_note() %}
+{% if people|length == 1 %}<p class="section-note">With one accounting user, fair share does not order {{ group_name }}'s own requests: which jobs start first is up to each schedd's job order (job priority).</p>{% endif %}
+{% endmacro %}
+
+<details class="section" open data-section="globalview_group_accounting_users">
+  <summary><h2>Accounting users ({{ people|length }})</h2></summary>
+  <p class="section-note">The names fair share charges, each job's <code>AccountingGroup</code> ({{ group_name }}.&lt;user&gt;){% if people|length > 1 %}: {{ people|selectattr('used')|list|length }} of them using cores now{% endif %}. Priority is per tier.</p>
+  {% if people %}
+  <div class="tab-bar">
+    {% for t in tabs %}
+    <button class="tab-btn{% if t == tab %} active{% endif %}" data-tab="acct-{{ t }}">{{ {'all': 'All tiers', 'outside': 'Outside the tiers'}.get(t, t) }}</button>
+    {% endfor %}
+  </div>
+
+  <div class="tab-pane{% if tab == 'all' %} active{% endif %}" id="acct-all">
+    {% set marks = {
+      'fair_share': ('st-fs', '■', 'stopped by fair share'),
+      'no_match': ('st-nm', '□', 'allowed, no free slot matched'),
+      'unknown': ('st-unk', '?', 'no report from the negotiator')} %}
+    <p class="section-note">Cores add up across tiers. Each tier's cell is marked by the user's state there, from that tier's negotiator's last cycle:</p>
+    <p class="st-legend"><span class="st-fs">■ Stopped by fair share</span> <span class="st-nm">□ Allowed, no free slot matched</span> <span class="st-unk">? No report from the negotiator</span> <span>No mark: no idle jobs for the tier</span></p>
+    {% if people|length > 1 %}<input type="text" class="table-filter" placeholder="Find an accounting user" data-table="acct-table">{% endif %}
+    <div class="table-scroll">
+    <table class="data-table compact sortable" id="acct-table" data-sort-default="1:desc">
+      <thead><tr>
+        <th>Accounting user</th>
+        <th data-sort="num">Cores used</th>
+        {% for t in tiers %}<th data-sort="num">{{ t }}</th>{% endfor %}
+        {% if outside_used %}<th data-sort="num">Outside the tiers</th>{% endif %}
+        <th data-sort="num">Cores pending</th>
+      </tr></thead>
+      <tbody>
+      {% for p in people %}
+      <tr>
+        <td>{{ p.user }}</td>
+        <td>{{ p.used|fmt }}</td>
+        {% for t in tiers %}{% set m = marks.get(p.status[t]) %}<td{% if m %} class="{{ m[0] }}" title="{{ t }}: {{ m[2] }}"{% endif %}>{{ p.tiers[t].used|fmt if t in p.tiers else 0 }}{% if m %} <span class="st-mark" aria-hidden="true">{{ m[1] }}</span><span class="visually-hidden">, {{ m[2] }}</span>{% endif %}</td>{% endfor %}
+        {% if outside_used %}<td>{{ p.outside_used|fmt }}</td>{% endif %}
+        <td>{{ p.pending|fmt }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+    {{ order_note() }}
+  </div>
+
+  {% for row in tier_rows %}
+  {% set rows = tier_people[row.tier] %}
+  <div class="tab-pane{% if tab == row.tier %} active{% endif %}" id="acct-{{ row.tier }}">
+    <p class="pane-head"><strong>{{ row.tier }}</strong>: {{ group_name }} uses {{ row.used|fmt }} of its {{ row.tier_total|fmt }} cores ({{ "%.2f%%"|format(row.pct) }}){% if row.expected_pct is not none %}; its fair share is {{ "%.2f%%"|format(row.expected_pct) }}{% endif %}. {{ row.reason }} <a href="/globalview/tier/{{ row.tier }}">All groups at {{ row.tier }}</a></p>
+    {% set lc = last_cycle.get(row.tier) %}
+    <p class="section-note">{% if lc %}The {{ row.tier }} negotiator's last cycle ({{ lc.time|utc }}): {{ lc.matches|fmt }} matches; it stopped {{ lc.stopped }} users at their fair-share limit, {{ lc.stopped_here }} of them in {{ group_name }}.{% else %}No report from the {{ row.tier }} negotiator.{% endif %} {% if allocation[row.tier] is not none %}It allowed {{ group_name }} {{ allocation[row.tier]|fmt }} cores here.{% endif %} {{ rows|length }} accounting users with cores or idle jobs here.</p>
+    {% if rows %}
+    {% if rows|length > 1 %}<input type="text" class="table-filter" placeholder="Find an accounting user" data-table="acct-table-{{ row.tier }}">{% endif %}
+    <div class="table-scroll">
+    <table class="data-table compact sortable" id="acct-table-{{ row.tier }}" data-sort-default="1:desc">
+      <thead><tr>
+        <th>Accounting user</th>
+        <th data-sort="num">Cores used here</th>
+        <th data-sort="num" title="Cores of its idle jobs that may run at {{ row.tier }} (they may run at other tiers too)">Idle cores that may run here</th>
+        <th>Status</th>
+        <th data-sort="num" title="In how many of the {{ row.tier }} negotiator's last cycles it was stopped at its fair-share limit">Stopped by fair share{% if lc %}, of the last {{ lc.count }} cycles{% endif %}</th>
+        <th data-sort="num" title="Lower is better: the negotiator shares the group's cores in inverse proportion to it">Priority</th>
+      </tr></thead>
+      <tbody>
+      {% for r in rows %}
+      <tr>
+        <td>{{ r.user }}</td>
+        <td>{{ r.used|fmt }}</td>
+        <td>{{ r.pending|fmt }}</td>
+        <td{% if r.status.startswith('No idle') %} class="muted"{% endif %}>{{ r.status }}</td>
+        <td>{{ r.stopped }}</td>
+        <td>{% if r.priority is not none %}{{ r.priority|round|int|fmt }}{% endif %}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+    {{ order_note() }}
+    {% endif %}
+  </div>
+  {% endfor %}
+
+  {% if outside_used %}
+  <div class="tab-pane{% if tab == 'outside' %} active{% endif %}" id="acct-outside">
+    <p class="section-note">These sites' slots are not in the four tiers' negotiators, whose accounting gwmsmon reads: their fair share does not apply here. From the running jobs: {% for site, cores in outside %}<a href="/prodview/site/{{ site }}">{{ site }}</a> {{ cores|fmt }}{% if not loop.last %}, {% endif %}{% endfor %}.</p>
+    <table class="data-table compact sortable" data-sort-default="1:desc">
+      <thead><tr><th>Accounting user</th><th data-sort="num">Cores running</th><th>Sites</th></tr></thead>
+      <tbody>
+      {% for p in people if p.outside_used %}
+      <tr><td>{{ p.user }}</td><td>{{ p.outside_used|fmt }}</td><td>{{ p.outside|dictsort|map('first')|join(', ') }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  {% else %}
+  <p class="section-note">No job and no negotiator record charges this group now.</p>
+  {% endif %}
+</details>
+
+<details class="section" data-section="globalview_group_owners">
+  <summary><h2>Owners ({{ owners|length }})</h2></summary>
+  <p class="section-note">The accounts that submitted this group's jobs on the schedds (each job's <code>Owner</code>). Fair share does not use them: every job is charged to its accounting user, whichever account submitted it.</p>
   <div class="table-scroll">
   <table class="data-table sortable" data-sort-default="3:desc">
     <thead><tr>
-      <th>User</th>
+      <th>Owner</th>
       <th data-sort="num">Running</th>
       <th data-sort="num">Idle</th>
       <th data-sort="num">CPUs Use</th>
       <th data-sort="num">CPUs Pend</th>
     </tr></thead>
     <tbody>
-    {% for user, data in users %}
+    {% for user, data in owners %}
     <tr>
       <td><a href="/globalview/request/{{ user }}">{{ user }}</a></td>
       <td>{{ data.Running|fmt }}</td>
@@ -98,5 +207,17 @@
     </tbody>
   </table>
   </div>
+</details>
+
+<details class="section" data-section="globalview_group_how">
+  <summary><h2>How fair share works</h2></summary>
+  <ul class="section-note">
+    <li>Each tier has its own negotiator. They run on their own, every few minutes (CERN's about every 36 s), each over its own slots, busy and free, with their own priorities.</li>
+    <li>A negotiator first splits its cores between the accounting groups. Each group gets the smaller of what it asks for (its running and idle cores at every tier, as the schedds report them) and its quota; the cores left go to the groups that still want more, by quota. A group that does not fill its allocation keeps what it got and the rest is split again, up to 3 rounds. <strong>Allowed</strong> is a group's allocation in its last round.</li>
+    <li>Inside a group, the accounting users with idle jobs (each job's <code>AccountingGroup</code>, group.user) share the allocation in inverse proportion to their priority: half the priority value, twice the share. The priority follows the cores the user used recently at that tier, times its priority factor. Users that got all their jobs matched or matched nothing drop out, and the rest share again, until the allocation is used or nothing more matches.</li>
+    <li><strong>Stopped by fair share</strong>: the negotiator reports the user as stopped at its share while it still had idle jobs that fit a free slot. Otherwise idle jobs that may run at the tier stay idle because no free slot matched them.</li>
+    <li>Among one accounting user's jobs, which start first is up to each schedd's job order (job priority), not fair share.</li>
+    <li>HEPCloud and the volunteer site are outside the four tiers' negotiators: this fair share does not apply there.</li>
+  </ul>
 </details>
 {% endblock %}

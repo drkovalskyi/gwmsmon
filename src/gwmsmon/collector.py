@@ -75,6 +75,7 @@ def _notify_watchdog(state=None):
 from gwmsmon import config, load, trends
 from gwmsmon.query import (
     query_all, query_history_parallel, query_accounting_ads,
+    query_negotiator_cycles,
     query_unclaimed_by_tier,
 )
 from gwmsmon.state import EXIT_CODE_STATE_FILE, EXIT_CODE_WINDOW, State
@@ -160,7 +161,12 @@ def main():
             neg_hosts = cfg.get("htcondor", "negotiator_collectors",
                                 fallback="")
             accounting_ads = query_accounting_ads(neg_hosts) if neg_hosts else []
-            state.update(jobs, summary_ads, factory_data, accounting_ads)
+            negotiator_cycles = (query_negotiator_cycles(neg_hosts)
+                                 if neg_hosts else {})
+            log.info("negotiator cycles: %s", {
+                t: len(v["cycles"]) for t, v in negotiator_cycles.items()})
+            state.update(jobs, summary_ads, factory_data, accounting_ads,
+                         negotiator_cycles=negotiator_cycles)
             del jobs, summary_ads, factory_data, accounting_ads
             gc.collect()
             history_jobs, completed_jobs, _ = query_history_parallel(
@@ -246,6 +252,8 @@ def main():
                                 fallback="")
             tp = time.perf_counter()
             accounting_ads = query_accounting_ads(neg_hosts) if neg_hosts else []
+            negotiator_cycles = (query_negotiator_cycles(neg_hosts)
+                                 if neg_hosts else {})
             phase_t["acct_ads"] = time.perf_counter() - tp
             tp = time.perf_counter()
             free_by_site = {}
@@ -258,7 +266,8 @@ def main():
             rss_phase["after_acct_ads"] = _rss_mb()
             tp = time.perf_counter()
             state.update(jobs, summary_ads, factory_data, accounting_ads,
-                         unclaimed_by_tier=unclaimed_by_tier)
+                         unclaimed_by_tier=unclaimed_by_tier,
+                         negotiator_cycles=negotiator_cycles)
             phase_t["state_update"] = time.perf_counter() - tp
             rss_phase["after_state_update"] = _rss_mb()
             _notify_watchdog(f"cycle {cycle}: state_update done")

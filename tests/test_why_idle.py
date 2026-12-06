@@ -86,7 +86,9 @@ def test_analyse():
     assert out["rejected_by_matching"] == 1
     assert out["slots_fit"] == 3 and out["unchecked"] == 1
     assert out["slots_fit_free"] == 2   # a1 and a5; a2 is claimed
-    assert out["fit_by_site"] == {"T2_A": [3, 2]}
+    # [fitting, free, jobs the free ones hold]; a2 is busy: apart
+    assert out["fit_by_site"] == {"T2_A": [3, 2, 2]}
+    assert out["slots_fit_busy"] == 1 and out["free_jobs"] == 2
     # production runs at T3_HPC but its slots are in a pool not read
     assert out["sites_not_visible"] == ["T3_HPC"]
     assert out["sites_without_slots"] == ["T2_DOWN"]
@@ -281,3 +283,58 @@ def test_history_appends_and_forgets(tmp_path):
     assert [x["t"] for x in lines] == [now, now + 1800]
     append_history(str(tmp_path), now + 30 * 86400, {})
     assert not path.exists()
+
+
+def test_pilot_inventory_and_more_sites():
+    from gwmsmon.why_idle import largest_pilots, more_sites, pilot_inventory
+    io = dict(type_="Static", cpus=1, memory=3000, total_cpus=1,
+              total_memory=3000)
+    slots = [
+        _slot(name="slot1@g1@h1", site="T2_A", total_cpus=8,
+              total_memory=16000, cpus=4),
+        dict(_slot(name="slot2@g1@h1", site="T2_A", **io), type_id=3),
+        _slot(name="slot1_1@g1@h1", site="T2_A", type_="Dynamic", cpus=4,
+              state="Claimed"),
+        _slot(name="slot1@g2@h2", site="T2_FAR", total_cpus=8,
+              total_memory=16000, cpus=8),
+        _slot(name="slot1@g3@h3", site="T2_FAR", total_cpus=8,
+              total_memory=16000, cpus=0, state="Claimed"),
+        _slot(name="slot1@g4@h4", site="T2_SMALL", total_cpus=2,
+              total_memory=4000, cpus=2),
+    ]
+    pilots = largest_pilots(slots)
+    assert {s: len(v) for s, v in pilots.items()} == {
+        "T2_A": 1, "T2_FAR": 2, "T2_SMALL": 1}
+    inv = pilot_inventory(slots, pilots, NOW)
+    a = inv["sites"]["T2_A"]
+    assert a["pilots"] == 1 and a["cores"] == 8 and a["io_slots"] == 1
+    assert a["free_cores"] == 4          # the partitionable slot's rest
+    assert inv["totals"]["pilots"] == 4 and inv["totals"]["sites"] == 3
+    # a 4-core job that may run at T2_A only: two pilots at T2_FAR could
+    # take it, one has the room now; T2_SMALL's are too small
+    p = dict(P, sites=["T2_A"])
+    m = more_sites(p, pilots, NOW)
+    assert m["pilots_could_fit"] == 2 and m["with_room_free_now"] == 1
+    assert m["by_site"] == {"T2_FAR": {"pilots": 2, "free_now": 1}}
+
+
+def test_free_capacity_in_jobs_io_slots_and_pilot_matching():
+    """A free 100-core pilot holds many 4-core jobs; an I/O slot takes
+    only jobs that ask for one; a pilot HTCondor refuses even when empty
+    cannot take the job (review 2026-12-06)."""
+    p = dict(P, disk_kb=1_000_000, io_slots=0)
+    big = _slot(name="slot1@g@big", cpus=100, memory=200_000,
+                disk=100_000_000, total_cpus=100, total_memory=200_000,
+                total_disk=100_000_000)
+    io = dict(_slot(name="slot2@g@big", type_="Static", cpus=1,
+                    memory=3000, total_cpus=1, total_memory=3000),
+              type_id=3)
+    other = _slot(name="slot1@g@other")
+    out = analyse(dict(p, cores=1, memory_mb=2000), {"T2_A": [big, io]}, NOW)
+    # the I/O slot is not a slot for a job that asks for none
+    assert out["slots_at_sites"] == 1 and out["slots_fit"] == 1
+    out = analyse(p, {"T2_A": [big, other]}, NOW,
+                  pilot_match=lambda s: s["name"] != "slot1@g@other")
+    assert out["free_jobs"] == 25 + 2    # 100 cores / 4; 8 / 4
+    assert out["pilots_could_fit"] == 1
+    assert out["pilots_refused_by_matching"] == 1

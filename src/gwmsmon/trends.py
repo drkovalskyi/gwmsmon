@@ -43,6 +43,10 @@ DROP_SHARE = 0.5
 DROP_MIN_CORES = {"site": 1000, "schedd": 1000, "request": 500}
 RECENT_POINTS = {"site": 288, "schedd": 288, "request": 72}
 LEFT_KEEP = 86400            # M6: requests that left, kept in view
+# a request counts as left after no job of it has been in the pool this
+# long: tail requests have gaps between batches of merge, cleanup and
+# log-collect jobs, and a failed schedd query hides jobs for a cycle
+LEFT_AFTER = 6 * 3600
 CYCLE_GAP_MAX = 900          # core-hours: a longer gap counts this long
 # Free cores (M1): unclaimed slots by shape. I/O slots (SlotTypeID 3,
 # 1 core, only for jobs that ask for I/O slots) are counted apart
@@ -66,8 +70,10 @@ _SAFE = re.compile(r"^[A-Za-z0-9._@-]+$")
 
 
 def campaign_of(meta):
-    """A request's campaign: its first step's, since a TaskChain names
-    each step's campaign, comma-separated."""
+    """A request's campaign: its first step's. The collector takes the
+    request's metadata from its first step's main jobs (a TaskChain job
+    names only its own step's campaign); the comma split is for older
+    jobs that listed every step's."""
     name = str(meta.get("CMS_CampaignName") or "")
     return name.split(",", 1)[0].strip() or None
 
@@ -83,24 +89,25 @@ def entity_file(entity):
 # --- Free cores (M1) ---
 
 def free_shape(ad_values, now):
-    """(cores, memory GB, hours left, io) of an unclaimed slot, from the
-    plain values query_unclaimed_by_tier reads."""
+    """(cores, memory MB, minutes left, io) of an unclaimed slot, from the
+    plain values query_unclaimed_by_tier reads. MB and minutes, not whole
+    GB and hours: the checks against jobs are exact (review 2026-12-06)."""
     cpus = ad_values.get("Cpus") or 0
     mem = ad_values.get("Memory") or 0
     todie, mct = ad_values.get("GLIDEIN_ToDie"), ad_values.get("MyCurrentTime")
     left = (todie - mct) if isinstance(todie, (int, float)) \
         and isinstance(mct, (int, float)) else 0
-    hours = max(0, min(LEFT_HOURS_CAP, int(left // 3600)))
+    minutes = max(0, min(LEFT_HOURS_CAP * 60, int(left // 60)))
     io = ad_values.get("SlotTypeID") == IO_SLOT_TYPE
     return (int(cpus) if isinstance(cpus, (int, float)) else 0,
-            int(mem // 1000) if isinstance(mem, (int, float)) else 0,
-            hours, io)
+            int(mem) if isinstance(mem, (int, float)) else 0,
+            minutes, io)
 
 
 def add_free_slot(by_site, site, shape):
     s = by_site.setdefault(site or "unknown", {"slots": 0, "cores": 0,
                                                "io_slots": 0, "shapes": {}})
-    cpus, mem_gb, hours, io = shape
+    cpus, mem_mb, minutes, io = shape
     if io:
         s["io_slots"] += 1
         return
@@ -108,7 +115,7 @@ def add_free_slot(by_site, site, shape):
         return
     s["slots"] += 1
     s["cores"] += cpus
-    k = f"{cpus}|{mem_gb}|{hours}"
+    k = f"{cpus}|{mem_mb}|{minutes}"
     s["shapes"][k] = s["shapes"].get(k, 0) + 1
 
 
@@ -133,40 +140,59 @@ def idle_configs_by_site(workflows):
     return out
 
 
+def _failed(shape_key, config):
+    """The checks a job configuration fails on a free slot's shape."""
+    cpus, mem_mb, minutes = (int(x) for x in shape_key.split("|"))
+    cores, memory, walltime = config[:3]
+    return [k for k, bad in (
+        ("cores", cores > cpus),
+        ("memory", memory > mem_mb),
+        ("walltime", walltime > minutes
+         and minutes < LEFT_HOURS_CAP * 60)) if bad]
+
+
 def why_free(shape_key, configs):
     """Why free cores of this shape stay free: fits_idle_jobs,
     no_idle_job, or the check that rules out the most idle jobs."""
-    cpus, mem_gb, hours = (int(x) for x in shape_key.split("|"))
     if not configs:
         return "no_idle_job"
     against = {"cores": 0, "memory": 0, "walltime": 0}
-    for cores, memory, walltime, idle in configs:
-        failed = [k for k, bad in (
-            ("cores", cores > cpus),
-            # memory is read in whole GB: a slot with 15.5 GB free shows
-            # 15, and a job asking 15,500 MB is not counted as fitting
-            ("memory", memory > (mem_gb + 1) * 1000),
-            # and time left in whole hours, the same way
-            ("walltime", walltime * 60 >= (hours + 1) * 3600
-             and hours < LEFT_HOURS_CAP)) if bad]
+    for config in configs:
+        failed = _failed(shape_key, config)
         if not failed:
             return "fits_idle_jobs"
         for k in failed:
-            against[k] += idle
+            against[k] += config[3]
     return FREE_REASONS[max(against, key=against.get)]
 
 
 def free_cores(free_by_site, workflows, now):
+    """Free cores by site and why they stay free. Cores of shapes an idle
+    job fits count as fits_idle_jobs only up to the cores of the idle
+    jobs that fit them; the rest is not_enough_idle_work (3,212 free cores
+    were counted as fitting 7 idle cores at a site, 2026-12-06)."""
     configs = idle_configs_by_site(workflows)
     sites = {}
     totals = {"free_cores": 0, "free_slots": 0, "io_slots": 0,
               "by_reason": {}}
     for site, s in free_by_site.items():
-        by_reason = {}
-        for k, n in s["shapes"].items():
-            why = why_free(k, configs.get(site, []))
-            by_reason[why] = by_reason.get(why, 0) + int(k.split("|")[0]) * n
         idle = configs.get(site, [])
+        by_reason = {}
+        fit_cores, fitting = 0, set()
+        for k, n in s["shapes"].items():
+            cores = int(k.split("|")[0]) * n
+            fit = {i for i, c in enumerate(idle) if not _failed(k, c)}
+            if fit:
+                fit_cores += cores
+                fitting |= fit
+                continue
+            why = why_free(k, idle)
+            by_reason[why] = by_reason.get(why, 0) + cores
+        if fit_cores:
+            work = sum(idle[i][3] * idle[i][0] for i in fitting)
+            by_reason["fits_idle_jobs"] = min(fit_cores, work)
+            if fit_cores > work:
+                by_reason["not_enough_idle_work"] = fit_cores - work
         sites[site] = {
             "free_cores": s["cores"], "free_slots": s["slots"],
             "io_slots": s["io_slots"],
@@ -194,6 +220,14 @@ def stuck(workflows, site_cpus_cat, now):
                if any(v for v in cats.values())}
     groups = {}
     for req, subtasks in workflows.items():
+        # the request's priority is its main jobs': special jobs keep the
+        # JobPrio they had when they were created, before any change
+        prios = [st.get("_priority", {}).get("_min", 0)
+                 for k, st in subtasks.items()
+                 if not k.startswith("_") and isinstance(st, dict)]
+        main = [p for p in prios if p < SPECIAL_JOB_PRIO]
+        req_prio = int(min(main) if main else
+                       min(prios, default=0) % SPECIAL_JOB_PRIO)
         for st_name, st in subtasks.items():
             if st_name.startswith("_") or not isinstance(st, dict):
                 continue
@@ -210,7 +244,7 @@ def stuck(workflows, site_cpus_cat, now):
                 g["idle_jobs"] += idle
                 g["idle_cores"] += c.get("CpusPending", 0)
                 r = g["requests"].setdefault(req, {
-                    "priority": int(prio % SPECIAL_JOB_PRIO),
+                    "priority": req_prio,
                     "idle_jobs": 0, "idle_cores": 0, "special": False})
                 r["idle_jobs"] += idle
                 r["idle_cores"] += c.get("CpusPending", 0)
@@ -238,12 +272,23 @@ class Trends:
             os.makedirs(os.path.join(self.dir, sub), exist_ok=True)
         self.normals = self._load("normals.json", {})
         self.life = self._load("request_life.json", {})
-        self.hour = None
-        self.hour_sums = {}
-        self.recent = {}            # entity -> last values of its drop key
-        self.drop_since = {}
+        # kept on disk each cycle, so a restart neither empties the
+        # current hour nor resets the drops' "normal" and "since"
+        st = self._load("trends_state.json", {})
+        self.hour = st.get("hour")
+        self.hour_sums = st.get("hour_sums", {})
+        self.hour_cycles = st.get("hour_cycles", 0)
+        # entity -> [[t, value of its drop key], ...]
+        self.recent = {e: [p for p in v if isinstance(p, list)]
+                       for e, v in st.get("recent", {}).items()}
+        self.drop_since = st.get("drop_since", {})
         self.last_trim = 0
-        self.prev_t = None
+        self.prev_t = st.get("prev_t")
+        # when gwmsmon began following requests: a request first seen
+        # then was already running, so its time in the pool is unknown
+        self.tracking_start = st.get("tracking_start") or min(
+            (r.get("first_seen", time.time()) for r in self.life.values()),
+            default=None)
 
     def _load(self, name, default):
         try:
@@ -311,6 +356,8 @@ class Trends:
 
     def update(self, snap, free_by_site, now):
         now = int(now)
+        if self.tracking_start is None:
+            self.tracking_start = now
         rows = self.rows(snap, free_by_site)
         for entity, values in rows.items():
             self._append("5min", entity, now, values)
@@ -319,19 +366,43 @@ class Trends:
         left = self._life(snap, now)
         _atomic_json(os.path.join(self.basedir, "left_pool.json"),
                      {"updated": now, "keep_seconds": LEFT_KEEP,
+                      "left_after_seconds": LEFT_AFTER,
+                      "tracking_start": int(self.tracking_start),
                       "requests": left})
         if now - self.last_trim > 86400:
             self._trim(now)
             self.last_trim = now
         self.prev_t = now
+        _atomic_json(os.path.join(self.dir, "trends_state.json"), {
+            "hour": self.hour, "hour_sums": self.hour_sums,
+            "hour_cycles": self.hour_cycles, "recent": self.recent,
+            "drop_since": self.drop_since, "prev_t": self.prev_t,
+            "tracking_start": int(self.tracking_start)})
         return drops, left
 
     def _hourly(self, rows, now):
         hour = now // 3600 * 3600
-        if self.hour is not None and hour != self.hour and self.hour_sums:
+        if self.hour is not None and hour != self.hour:
+            self._close_hour()
+        self.hour = hour
+        self.hour_cycles += 1
+        for entity, values in rows.items():
+            sums = self.hour_sums.setdefault(entity, {})
+            for k, v in values.items():
+                s = sums.setdefault(k, [0, 0])
+                s[0] += v
+                s[1] += 1
+
+    def _close_hour(self):
+        """Write the hour that ended: each entity's means and normals."""
+        if self.hour_sums:
             how = str(int(self.hour // 3600 + 72) % WEEK_HOURS)  # Monday 0
+            # over every cycle of the hour: an entity absent from a cycle
+            # (a campaign, schedd or quiet site) counts 0 there, not as
+            # missing (its 2 active hours are not its daily mean)
+            cycles = max(self.hour_cycles, 1)
             for entity, sums in self.hour_sums.items():
-                means = {k: v[0] / v[1] for k, v in sums.items() if v[1]}
+                means = {k: v[0] / cycles for k, v in sums.items() if v[1]}
                 self._append("hourly", entity, self.hour, means)
                 dk = DROP_KEY.get(kind_of(entity))
                 if dk in means:
@@ -341,49 +412,54 @@ class Trends:
                     del vals[:-NORMAL_WEEKS]
             _atomic_json(os.path.join(self.dir, "normals.json"),
                          self.normals)
-            self.hour_sums = {}
-        self.hour = hour
-        for entity, values in rows.items():
-            sums = self.hour_sums.setdefault(entity, {})
-            for k, v in values.items():
-                s = sums.setdefault(k, [0, 0])
-                s[0] += v
-                s[1] += 1
+        self.hour_sums = {}
+        self.hour_cycles = 0
 
     def _drops(self, rows, snap, now):
+        """Running cores far below normal (M5). Sites and schedds known
+        before and absent now count 0 (a schedd whose query fails, a site
+        whose pilots are all gone); requests only while they have idle
+        main jobs (one that is finishing or has left is not held back)."""
         how = str(int(now // 3600 + 72) % WEEK_HOURS)
         values = {}
         for entity, v in rows.items():
             kind = kind_of(entity)
             if kind in ("site", "schedd"):
                 values[entity] = (kind, v[DROP_KEY[kind]])
+        for entity in self.recent:
+            kind = kind_of(entity)
+            if kind in ("site", "schedd") and entity not in values:
+                values[entity] = (kind, 0)
         for req, subtasks in snap.get("prodview", {}).get(
                 "workflows", {}).items():
-            cores = sum(st.get("Summary", {}).get("CpusInUse", 0)
-                        for k, st in subtasks.items()
-                        if not k.startswith("_") and isinstance(st, dict))
-            if cores or "request:" + req in self.recent:
-                values["request:" + req] = ("request", cores)
-        for entity in list(self.recent):    # a request that left: 0
-            if entity.startswith("request:") and entity not in values:
-                values[entity] = ("request", 0)
+            cores = idle_main = 0
+            for k, st in subtasks.items():
+                if k.startswith("_") or not isinstance(st, dict):
+                    continue
+                summ = st.get("Summary", {})
+                cores += summ.get("CpusInUse", 0)
+                if st.get("_priority", {}).get("_min", 0) < SPECIAL_JOB_PRIO:
+                    idle_main += summ.get("CpusPending", 0)
+            values["request:" + req] = ("request", cores, idle_main)
         out = []
-        for entity, (kind, v) in values.items():
+        for entity, val in values.items():
+            kind, v = val[0], val[1]
             recent = self.recent.setdefault(entity, [])
             weekly = self.normals.get(entity, {}).get(how, [])
             if len(weekly) >= 2:
                 normal, basis = _median(weekly), (
                     f"same hour of the week, {len(weekly)} weeks")
             else:
-                normal = _median(recent)
-                basis = ("last 6 hours" if kind == "request"
-                         else "last 24 hours")
-            recent.append(v)
+                normal = _median([x[1] for x in recent])
+                hours = (now - recent[0][0]) / 3600 if recent else 0
+                basis = f"last {round(hours, 1):g} hours"
+            recent.append([now, v])
             del recent[:-RECENT_POINTS[kind]]
-            if kind == "request" and not any(recent):
+            if not any(x[1] for x in recent):
                 del self.recent[entity]
             dropped = (normal is not None and v < DROP_SHARE * normal
-                       and normal - v >= DROP_MIN_CORES[kind])
+                       and normal - v >= DROP_MIN_CORES[kind]
+                       and (kind != "request" or val[2] > 0))
             if not dropped:
                 self.drop_since.pop(entity, None)
                 continue
@@ -391,6 +467,10 @@ class Trends:
             out.append({"entity": entity, "running_cores": v,
                         "normal": round(normal), "basis": basis,
                         "since": since})
+        # requests that left: no longer followed
+        for entity in [e for e in self.recent
+                       if e.startswith("request:") and e not in values]:
+            del self.recent[entity]
         out.sort(key=lambda d: d["running_cores"] - d["normal"])
         doc = {"updated": now, "share": DROP_SHARE,
                "min_cores": DROP_MIN_CORES, "drops": out}
@@ -398,8 +478,10 @@ class Trends:
         return doc
 
     def _life(self, snap, now):
-        """Each request's life in the pool; those that left are written
-        to finished_requests.jsonl and kept in view for a day (M6)."""
+        """Each request's life in the pool. One that has had no job in the
+        pool for LEFT_AFTER has left: written once to
+        finished_requests.jsonl (a later record of the same request
+        replaces it on reading) and kept in view for a day (M6)."""
         dt = min(now - self.prev_t, CYCLE_GAP_MAX) if self.prev_t else 0
         live = set()
         for req, subtasks in snap.get("prodview", {}).get(
@@ -418,21 +500,23 @@ class Trends:
                     prios.append(p)
             meta = subtasks.get("_metadata", {})
             r = self.life.get(req)
-            if r is None or r.get("left"):
-                r = self.life[req] = r or {
+            if r is None:
+                r = self.life[req] = {
                     "first_seen": now, "core_hours": 0.0,
                     "max_running_cores": 0}
-                r.pop("left", None)
+            r.pop("left", None)
             r["last_seen"] = now
             r["core_hours"] = round(r["core_hours"] + run * dt / 3600, 1)
             r["max_running_cores"] = max(r["max_running_cores"], run)
             r["running_cores"], r["idle_cores"] = run, idle
             if prios:
                 r["priority"] = int(min(prios))
-            if campaign_of(meta):
+            # its first step's campaign: a first-step job's value replaces
+            # one taken while only later steps' jobs were left
+            first_step = meta.get("_rank", [1, 99])[:2] == [0, 2]
+            if campaign_of(meta) and (first_step or "campaign" not in r):
                 r["campaign"] = campaign_of(meta)
-                if "," in str(meta.get("CMS_CampaignName")):
-                    r["campaigns"] = meta["CMS_CampaignName"]
+            r.pop("campaigns", None)
             if meta.get("CMS_RequestType"):
                 r["request_type"] = meta["CMS_RequestType"]
         left = []
@@ -441,10 +525,16 @@ class Trends:
             if req in live:
                 continue
             if not r.get("left"):
+                if now - r["last_seen"] < LEFT_AFTER:
+                    continue
                 r["left"] = r["last_seen"]
                 rec = dict(r, request=req,
                            hours_in_pool=round(
                                (r["last_seen"] - r["first_seen"]) / 3600, 1))
+                # already running when gwmsmon began following requests:
+                # its time in the pool is not known
+                if r["first_seen"] - self.tracking_start < 600:
+                    rec["first_seen_at_tracking_start"] = True
                 rec.pop("running_cores", None)
                 rec.pop("idle_cores", None)
                 with open(path, "a") as f:

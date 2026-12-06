@@ -181,12 +181,17 @@ def test_realistic_view_totals_merge():
                       "CpusInUse": 1400, "CpusPending": 360}
 
 
-def test_metadata_first_non_empty_wins():
-    """Worker A captures _metadata first with empty value (None), worker
-    B with real value. The "if val is not None" filter in the aggregator
-    means worker A's _metadata never has the key; worker B's does. After
-    merge, the real value from B is in dst."""
-    dst = {"_metadata": {"CMS_JobType": "Production"}}
-    _merge_partial(dst, {"_metadata": {"CMS_CampaignName": "Run3"}})
-    assert dst == {"_metadata": {"CMS_JobType": "Production",
-                                  "CMS_CampaignName": "Run3"}}
+def test_metadata_is_one_jobs_by_rank_never_summed():
+    """A request's metadata is one job's: the first step's main job
+    (lowest _rank), whichever worker saw it. Ints were summed across
+    workers before 2026-12-07 (memory, wall time, disk)."""
+    later = {"_rank": [0, 3, "/R/GEN/SIM"], "CMS_CampaignName": "SIM",
+             "OriginalMemory": 2000}
+    first = {"_rank": [0, 2, "/R/GEN"], "CMS_CampaignName": "GEN",
+             "OriginalMemory": 2000}
+    dst = {"_metadata": dict(later)}
+    _merge_partial(dst, {"_metadata": dict(first)})
+    assert dst == {"_metadata": first}
+    dst = {"_metadata": dict(first)}
+    _merge_partial(dst, {"_metadata": dict(later)})
+    assert dst == {"_metadata": first}

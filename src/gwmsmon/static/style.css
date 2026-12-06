@@ -217,6 +217,7 @@ details.section:not([open]) > summary h2::before {
   letter-spacing: 0.5px;
   margin-top: 2px;
 }
+.stat-sub { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
 
 /* Graphs */
 .graphs-row {
@@ -433,6 +434,20 @@ tbody tr.window-active td:first-child::before {
 }
 
 /* Why idle: the overview's high-priority idle tab, the request page */
+/* Group page */
+/* a user's state at a tier: a tint and a glyph (colour is never alone) */
+:root { --st-fs: #fcd5b5; --st-nm: #cddff9; }
+[data-theme="dark"] { --st-fs: #5a3a22; --st-nm: #24406a; }
+.data-table td.st-fs, .st-legend .st-fs { background: var(--st-fs); color: var(--text-primary); }
+.data-table td.st-nm, .st-legend .st-nm { background: var(--st-nm); color: var(--text-primary); }
+.st-mark { font-size: 10px; margin-left: 2px; }
+.st-legend { font-size: 12px; margin: 4px 0 8px; display: flex; flex-wrap: wrap; gap: 8px; }
+.st-legend span { padding: 1px 6px; border-radius: 3px; border: 1px solid var(--border-light); }
+.visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+.pane-head { font-size: 13px; margin: 0 0 6px; max-width: 1100px; }
+ul.section-note { padding-left: 18px; }
+ul.section-note li { margin: 4px 0; }
 .section-note { font-size: 12px; color: var(--text-muted); margin: 8px 0; max-width: 1100px; }
 .muted { color: var(--text-muted); }
 .why-config { margin: 16px 0 24px; }

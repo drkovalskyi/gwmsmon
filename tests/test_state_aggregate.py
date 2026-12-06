@@ -355,3 +355,90 @@ def test_flush_skips_missing_basedir(populated_state, tmp_path):
     populated_state.flush_snapshot(cfg)
     # Other views still wrote
     assert (tmp_path / "prodview" / "summary.json").exists()
+
+
+def test_site_tier_puts_hepcloud_and_volunteer_outside():
+    from gwmsmon.state import site_tier
+    assert site_tier("T2_CH_CERN_HLT") == "CERN"
+    assert site_tier("T1_US_FNAL") == "T1"
+    assert site_tier("T2_US_MIT") == "US_T2"
+    assert site_tier("T2_DE_DESY") == site_tier("T3_IT_Trieste") == \
+        "nonUS_T2_T3"
+    for site in ("T3_US_NERSC", "T3_US_Anvil", "T3_CH_Volunteer", "", None):
+        assert site_tier(site) is None
+
+
+def test_globalview_counts_every_job_by_accounting_label(tmp_path):
+    """Every vanilla job, CRAB or not, under its AccountingGroup: idle
+    cores by each tier its sites allow, running cores outside the tiers."""
+    jobs = [
+        _job(AccountingGroup="analysis.lavezzo", JobStatus=1, RequestCpus=4,
+             DESIRED_Sites="T2_CH_CERN,T2_US_MIT,T2_US_UCSD"),
+        _job(AccountingGroup="analysis.lavezzo", JobStatus=2, RequestCpus=2,
+             MATCH_GLIDEIN_CMSSite="T2_US_MIT"),
+        _job(AccountingGroup="production.cmsdataops", JobStatus=2,
+             RequestCpus=8, MATCH_GLIDEIN_CMSSite="T3_US_NERSC"),
+        _job(AccountingGroup="production.cmsdataops", JobStatus=1,
+             RequestCpus=8, DESIRED_Sites="T3_US_NERSC"),
+        _job(AccountingGroup="production.cmsdataops", JobStatus=5),
+        _job(AccountingGroup="analysis.lavezzo", JobStatus=1, JobUniverse=7),
+    ]
+    s = State()
+    s.update(jobs, summary_ads={}, factory_data={})
+    acct = s.snapshot["globalview"]["acct_users"]
+    lav = acct["analysis.lavezzo"]
+    assert (lav["MatchingIdle"], lav["CpusPending"], lav["CpusInUse"]) == \
+        (1, 4, 2)
+    assert lav["idle_by_tier"] == {"CERN": 4, "US_T2": 4}
+    assert "outside" not in lav
+    ops = acct["production.cmsdataops"]
+    assert ops["outside"] == {"T3_US_NERSC": 8}
+    assert ops["CpusPending"] == 8 and ops.get("idle_by_tier", {}) == {}
+    assert ops["Held"] == 1
+
+    cfg = _make_cfg(tmp_path)
+    s.flush_snapshot(cfg)
+    out = json.loads(
+        (tmp_path / "globalview" / "accounting_users.json").read_text())
+    assert out["users"]["analysis.lavezzo"]["idle_by_tier"]["US_T2"] == 4
+
+
+def test_negotiator_cycles_parsed_and_flushed(tmp_path, monkeypatch):
+    """Each tier's negotiator's last cycles, from its own ad: the
+    submitters it stopped at their fair-share limit, per cycle."""
+    from gwmsmon import query
+
+    class FakeCollector:
+        def __init__(self, host):
+            self.host = host
+
+        def query(self, *_a, **_kw):
+            if self.host == "down":
+                raise OSError("unreachable")
+            return [{"Name": "NEGOTIATORT1@vocms4100.cern.ch",
+                     "LastNegotiationCycleTime0": 200,
+                     "LastNegotiationCycleDuration0": 70,
+                     "LastNegotiationCycleMatches0": 9,
+                     "LastNegotiationCycleSubmittersShareLimit0":
+                         "b@cms, a@cms",
+                     "LastNegotiationCycleTime1": 100,
+                     "LastNegotiationCycleSubmittersShareLimit1": ""}]
+    monkeypatch.setattr(query.htcondor, "Collector", FakeCollector)
+    cycles = query.query_negotiator_cycles("vocms4100, down")
+    assert cycles == {"T1": {"negotiator": "NEGOTIATORT1@vocms4100.cern.ch",
+                             "cycles": [
+        {"time": 200, "duration": 70, "matches": 9,
+         "share_limited": ["a@cms", "b@cms"]},
+        {"time": 100, "duration": 0, "matches": 0, "share_limited": []}]}}
+
+    s = State()
+    s.update([], summary_ads={}, factory_data={}, accounting_ads=[
+        {"NegotiatorName": "NEGOTIATORT1@vocms4100.cern.ch",
+         "Name": "analysis.a@cms", "AccountingGroup": "analysis",
+         "SubmitterLimit": 5.0, "SubmitterShare": 0.25}],
+        negotiator_cycles=cycles)
+    s.flush_snapshot(_make_cfg(tmp_path))
+    acc = json.loads((tmp_path / "globalview" / "accounting.json").read_text())
+    assert acc["users"]["T1"][0]["SubmitterShare"] == 0.25
+    assert acc["cycles"]["T1"]["cycles"][0]["share_limited"] == ["a@cms",
+                                                                 "b@cms"]

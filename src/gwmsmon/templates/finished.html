@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}Finished Requests — gwmsmon{% endblock %}
+{% block content %}
+<h1>Requests That Left the Pool{% if request.args.get('campaign') %}: {{ request.args.get('campaign') }}{% endif %}</h1>
+{% if data %}
+<p class="section-note">Production requests whose jobs all left the pool in the last {{ days }} days (<a href="?days=1{% if request.args.get('campaign') %}&campaign={{ request.args.get('campaign')|urlencode }}{% endif %}">1</a> | <a href="?days=7{% if request.args.get('campaign') %}&campaign={{ request.args.get('campaign')|urlencode }}{% endif %}">7</a> | <a href="?days=30{% if request.args.get('campaign') %}&campaign={{ request.args.get('campaign')|urlencode }}{% endif %}">30</a>), newest first: {{ data.total|fmt }}. A request has left after 6 hours with no job in the pool; one that comes back is not listed. First and last seen in the pool by gwmsmon (kept since 2026-12-05: requests already running then show only their time since, and the medians leave them out), the core-hours their jobs used, their most running cores. Leaving the pool is not finishing: WMStats says whether a request completed.</p>
+{% if data.typical_by_campaign %}
+<h3>Typical, by campaign</h3>
+<table class="data-table compact sortable" data-sort-default="1:desc">
+  <thead><tr><th>Campaign</th><th data-sort="num">Requests</th><th data-sort="num">Median hours in the pool</th><th data-sort="num">Median core-hours</th></tr></thead>
+  <tbody>{% for c, t in data.typical_by_campaign.items() %}<tr><td><a href="?campaign={{ c|urlencode }}&days={{ days }}">{{ c }}</a></td><td style="text-align:right">{{ t.requests|fmt }}</td><td style="text-align:right" title="Over {{ t.requests_with_known_time }} requests whose whole time in the pool gwmsmon saw">{{ t.median_hours_in_pool if t.median_hours_in_pool is not none else '' }}</td><td style="text-align:right">{{ (t.median_core_hours or 0)|fmt }}</td></tr>{% endfor %}</tbody>
+</table>
+{% endif %}
+<input type="text" class="table-filter" placeholder="Filter..." data-table="fin-table">
+<div class="table-scroll">
+<table class="data-table sortable" id="fin-table" data-sort-default="1:desc">
+  <thead><tr><th>Request</th><th>Left</th><th>First seen</th><th data-sort="num">Hours in the pool</th><th data-sort="num">Priority</th><th>Campaign</th><th>Type</th><th data-sort="num">Core-hours</th><th data-sort="num">Most CPUs</th></tr></thead>
+  <tbody>
+  {% for r in data.requests %}
+  <tr><td><a href="/prodview/request/{{ r.request|urlencode }}">{{ r.request }}</a></td><td>{{ r.left }}</td><td>{{ r.first_seen }}</td><td style="text-align:right">{{ r.hours_in_pool }}</td><td style="text-align:right">{{ (r.priority or 0)|fmt }}</td><td>{{ r.campaign or '' }}</td><td>{{ r.request_type or '' }}</td><td style="text-align:right">{{ (r.core_hours or 0)|round|int|fmt }}</td><td style="text-align:right">{{ (r.max_running_cores or 0)|fmt }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% else %}<p class="section-note">Not available.</p>{% endif %}
+{% endblock %}

@@ -37,9 +37,9 @@
       <tr>
         <th>Name</th>
         <th>Type</th>
-        <th data-sort="num">Running</th>
-        <th data-sort="num">Idle</th>
-        <th data-sort="num">Held</th>
+        <th data-sort="num" title="Vanilla-universe jobs (the grid jobs); the schedd page counts every universe">Running</th>
+        <th data-sort="num" title="Vanilla-universe jobs">Idle</th>
+        <th data-sort="num" title="Vanilla-universe jobs">Held</th>
         <th title="Scheduler universe (DAGMan): Running/Idle/Held">Sched R/I/H</th>
         <th title="Local universe (per-task helpers): Running/Idle/Held">Local R/I/H</th>
         <th title="All other universes: Running/Idle/Held">Other R/I/H</th>
@@ -105,4 +105,51 @@
 </details>
 {% endif %}
 
+
+{% if load_info %}
+{% set lc = load_info.last_cycle %}
+<details class="section" open data-section="poolview_gwmsmon_load" id="gwmsmon-load">
+  <summary><h2>gwmsmon's Load on the Pool</h2></summary>
+  <p class="section-note">Every query gwmsmon made in its last cycle (started {{ lc.started }}, {{ lc.seconds }} s) and over the last day ({{ load_info.last_day.cycles }} cycles): time, ads, and bytes estimated from the records' size. gwmsmon backs off: a schedd at 95% duty cycle or more is not asked for its history (at most 6 cycles in a row), a collector that drops queries is not asked for its unclaimed slots, and the why-idle run is skipped.</p>
+  <div class="why-grid">
+  <div>
+  <h4>Last cycle, by kind</h4>
+  <table class="data-table compact sortable" data-sort-default="2:desc">
+    <thead><tr><th>Kind</th><th data-sort="num">Queries</th><th data-sort="num">Seconds</th><th data-sort="num">Ads</th><th data-sort="num">MB</th><th data-sort="num">Failed</th></tr></thead>
+    <tbody>{% for k, v in lc.by_kind.items() %}<tr><td>{{ k }}</td><td style="text-align:right">{{ v.queries|fmt }}</td><td style="text-align:right">{{ v.seconds }}</td><td style="text-align:right">{{ v.ads|fmt }}</td><td style="text-align:right">{{ (v.bytes / 1000000)|round(1) }}</td><td style="text-align:right" class="{% if v.failed %}warn{% endif %}">{{ v.failed }}</td></tr>{% endfor %}</tbody>
+  </table>
+  </div>
+  <div>
+  <h4>Last day, by kind</h4>
+  <table class="data-table compact sortable" data-sort-default="2:desc">
+    <thead><tr><th>Kind</th><th data-sort="num">Queries</th><th data-sort="num">Seconds</th><th data-sort="num">Ads</th><th data-sort="num">MB</th></tr></thead>
+    <tbody>{% for k, v in load_info.last_day.by_kind.items() %}<tr><td>{{ k }}</td><td style="text-align:right">{{ v.queries|fmt }}</td><td style="text-align:right">{{ v.seconds }}</td><td style="text-align:right">{{ v.ads|fmt }}</td><td style="text-align:right">{{ (v.bytes / 1000000)|round|int|fmt }}</td></tr>{% endfor %}</tbody>
+  </table>
+  </div>
+  {% if load_info.why_idle %}
+  <div>
+  <h4>Why-idle run ({{ load_info.why_idle.last_run }}, every 30 min)</h4>
+  <table class="data-table compact">
+    <thead><tr><th>Kind</th><th data-sort="num">Queries</th><th data-sort="num">Seconds</th><th data-sort="num">Ads</th><th data-sort="num">MB</th></tr></thead>
+    <tbody>{% for k, v in load_info.why_idle.by_kind.items() %}<tr><td>{{ k }}</td><td style="text-align:right">{{ v.queries|fmt }}</td><td style="text-align:right">{{ v.seconds }}</td><td style="text-align:right">{{ v.ads|fmt }}</td><td style="text-align:right">{{ (v.bytes / 1000000)|round(1) }}</td></tr>{% endfor %}</tbody>
+  </table>
+  {% if load_info.why_idle.run_skipped %}<p class="section-note warn">Last run skipped at {{ load_info.why_idle.run_skipped.at }}: {{ load_info.why_idle.run_skipped.why }}</p>{% endif %}
+  </div>
+  {% endif %}
+  </div>
+  <h4>The collectors' own busy signals</h4>
+  <table class="data-table compact">
+    <thead><tr><th>Collector</th><th data-sort="num">Pending queries</th><th data-sort="num">Peak</th><th data-sort="num">Dropped recently</th><th data-sort="num">Query workers</th><th data-sort="num">Duty cycle</th></tr></thead>
+    <tbody>{% for h, c in load_info.collectors.items() %}<tr><td>{{ h }}</td><td style="text-align:right">{{ c.get('PendingQueries', '') }}</td><td style="text-align:right">{{ c.get('PendingQueriesPeak', '') }}</td><td style="text-align:right" class="{% if c.get('RecentDroppedQueries') %}warn{% endif %}">{{ c.get('RecentDroppedQueries', c.get('error', '')) }}</td><td style="text-align:right">{{ c.get('ActiveQueryWorkers', '') }}</td><td style="text-align:right">{% if c.get('RecentDaemonCoreDutyCycle') is not none %}{{ (100 * c.RecentDaemonCoreDutyCycle)|round|int }}%{% endif %}</td></tr>{% endfor %}</tbody>
+  </table>
+  {% if load_info.busy_schedds %}<p class="section-note"><b>Busy schedds</b> (duty cycle): {% for n, d in load_info.busy_schedds.items() %}<a href="/poolview/schedd/{{ n }}">{{ n }}</a> {{ (100 * d)|round|int }}%{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
+  {% if lc.skipped %}<p class="section-note"><b>Skipped last cycle:</b> {% for q in lc.skipped %}{{ q.kind }} of {{ q.target }} ({{ q.why }}){% if not loop.last %}; {% endif %}{% endfor %}</p>{% endif %}
+  {% if lc.failed %}<p class="section-note"><b>Failed last cycle:</b> {% for q in lc.failed %}{{ q.kind }} of {{ q.target }}{% if not loop.last %}; {% endif %}{% endfor %}</p>{% endif %}
+  <h4>Slowest queries, last cycle</h4>
+  <table class="data-table compact">
+    <thead><tr><th>Kind</th><th>Target</th><th data-sort="num">Seconds</th><th data-sort="num">Ads</th><th data-sort="num">MB</th></tr></thead>
+    <tbody>{% for q in lc.slowest %}<tr><td>{{ q.kind }}</td><td>{{ q.target }}</td><td style="text-align:right">{{ q.seconds }}</td><td style="text-align:right">{{ q.ads|fmt }}</td><td style="text-align:right">{{ (q.bytes / 1000000)|round(1) }}</td></tr>{% endfor %}</tbody>
+  </table>
+</details>
+{% endif %}
 {% endblock %}

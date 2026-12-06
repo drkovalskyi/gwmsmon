@@ -60,6 +60,18 @@ if (_tb) _tb.addEventListener('click', toggleTheme);
     });
   });
 
+  // A link to a tab elsewhere on the page (the group page's tier names):
+  // switch to it in place and bring the tab bar into view if it is not
+  document.querySelectorAll('[data-tab-link]').forEach(function(a) {
+    a.addEventListener('click', function(e) {
+      if (!activateTab(a.dataset.tabLink)) return;
+      e.preventDefault();
+      history.replaceState(null, '', '#' + a.dataset.tabLink);
+      var btn = document.querySelector('.tab-btn[data-tab="' + a.dataset.tabLink + '"]');
+      btn.closest('.tab-bar').scrollIntoView({block: 'nearest'});
+    });
+  });
+
   // Activate tab from URL hash on load
   if (location.hash) {
     activateTab(location.hash.slice(1));
@@ -120,8 +132,13 @@ function sortTable(th, forceDir) {
     var av = a.children[idx].textContent.trim();
     var bv = b.children[idx].textContent.trim();
     if (isNum) {
-      av = parseFloat(av.replace(/,/g, '')) || 0;
-      bv = parseFloat(bv.replace(/,/g, '')) || 0;
+      // a blank or text cell ("—", "no idle jobs") is not 0: it sorts
+      // last in both directions
+      av = parseFloat(av.replace(/,/g, ''));
+      bv = parseFloat(bv.replace(/,/g, ''));
+      if (isNaN(av) || isNaN(bv)) {
+        return isNaN(av) - isNaN(bv);
+      }
     }
     var cmp = av < bv ? -1 : av > bv ? 1 : 0;
     return asc ? cmp : -cmp;

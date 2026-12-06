@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}Releases — gwmsmon{% endblock %}
+{% block content %}
+<h1>CMSSW Releases: Memory</h1>
+{% if data %}
+<p class="section-note">The CMSSW releases of production requests (a request's first step's), with their main jobs' memory used (HTCondor's ResidentSetSize_RAW, the most each used; before 2026-12-07 the rounded-up ResidentSetSize) against asked: running jobs now and finished jobs, the median and 95th percentile of used/asked in steps of 10%. A job is killed when it uses more than it asks: compare the peaks and the 95th percentile, not the median. Since 2026-12-05. See also <a href="/prodview/campaigns">Campaigns</a>.</p>
+<input type="text" class="table-filter" placeholder="Filter..." data-table="rel-table">
+<div class="table-scroll">
+<table class="data-table sortable" id="rel-table" data-sort-default="1:desc">
+  <thead><tr>
+    <th>Release</th><th data-sort="num">Requests</th><th data-sort="num">Running measured</th><th data-sort="num">Running median</th><th data-sort="num">Running 95%</th><th data-sort="num">Running most (MB)</th>
+    <th data-sort="num">Finished</th><th data-sort="num">Finished median</th><th data-sort="num">Finished 95%</th><th data-sort="num">Finished most (MB)</th><th data-sort="num">Used more than asked</th><th>Memory asked (MB: jobs)</th>
+  </tr></thead>
+  <tbody>
+  {% for r in data.releases %}
+  <tr>
+    <td>{{ r.release }}</td><td style="text-align:right">{{ r.requests|fmt }}</td><td style="text-align:right">{{ r.running_measured|fmt }}</td>
+    <td style="text-align:right">{% if r.running_measured %}{{ r.running_used_pct_median_at_most if r.running_used_pct_median_at_most is not none else '>300' }}%{% endif %}</td>
+    <td style="text-align:right">{% if r.running_measured %}{{ r.running_used_pct_p95_at_most if r.running_used_pct_p95_at_most is not none else '>300' }}%{% endif %}</td>
+    <td style="text-align:right">{{ r.running_used_mb_max|fmt }}</td><td style="text-align:right">{{ r.finished_jobs|fmt }}</td>
+    <td style="text-align:right">{% if r.finished_jobs %}{{ r.finished_used_pct_median_at_most if r.finished_used_pct_median_at_most is not none else '>300' }}%{% endif %}</td>
+    <td style="text-align:right">{% if r.finished_jobs %}{{ r.finished_used_pct_p95_at_most if r.finished_used_pct_p95_at_most is not none else '>300' }}%{% endif %}</td>
+    <td style="text-align:right">{{ r.finished_used_mb_max|fmt }}</td>
+    <td style="text-align:right" class="{% if r.finished_used_over_asked %}warn{% endif %}">{{ r.finished_used_over_asked|fmt }}</td>
+    <td>{% for a, n in r.jobs_by_memory_asked_mb.items() %}{{ a }}: {{ n|fmt }}{% if not loop.last %}, {% endif %}{% endfor %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% else %}<p class="section-note">Not available.</p>{% endif %}
+{% endblock %}

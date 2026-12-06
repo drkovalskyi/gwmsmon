@@ -331,6 +331,9 @@ _PRIO_THRESHOLDS = [
 # 2 for LogCollect, 4 for Merge. So they are all in B0, whatever the
 # request's priority, and JobPrio modulo this is the request's.
 SPECIAL_JOB_PRIO = 10_000_000
+# a request's lifetime efficiency is kept until it has had no completion
+# for this long
+LIFETIME_KEEP = 30 * 86400
 
 
 def _prio_block(job_prio):
@@ -393,11 +396,67 @@ def _memory_bucket(used_mb, asked_mb):
     return min(int(used_mb * 10 / asked_mb), MEMORY_BUCKETS - 1)
 
 
+# The tiers' negotiators (globalview accounting): a site's slots belong to
+# one of them, or to none (HEPCloud, the volunteer site) and no fair
+# share applies there. query.site_to_tier files HEPCloud under
+# nonUS_T2_T3, which is wrong for fair share.
+HEPCLOUD_SITES = frozenset({"T3_US_NERSC", "T3_US_TACC", "T3_US_PSC",
+                            "T3_US_SDSC", "T3_US_Anvil", "T3_US_Lancium",
+                            "T3_US_OSG"})
+
+
+def site_tier(site):
+    """The tier whose negotiator holds a site's slots; None outside them."""
+    if not site or site in HEPCLOUD_SITES or "Volunteer" in site:
+        return None
+    if site.startswith("T2_CH_CERN"):
+        return "CERN"
+    if site.startswith("T1_"):
+        return "T1"
+    if site.startswith("T2_US_"):
+        return "US_T2"
+    if site.startswith(("T2_", "T3_")):
+        return "nonUS_T2_T3"
+    return None
+
+
+def _account_label(view, job, status, cpus, label):
+    """A job under its accounting label (AccountingGroup, group.user), the
+    name the negotiators charge: running, idle and held jobs and cores,
+    the idle cores by each tier its sites allow, and the cores running
+    outside the tiers' negotiators, by site."""
+    a = _ensure(view, "acct_users", label)
+    if status == 2:
+        a["Running"] = a.get("Running", 0) + 1
+        a["CpusInUse"] = a.get("CpusInUse", 0) + cpus
+        site = job.get("MATCH_GLIDEIN_CMSSite")
+        if site and site_tier(site) is None:
+            out = _ensure(a, "outside")
+            out[site] = out.get(site, 0) + cpus
+    elif status == 1:
+        a["MatchingIdle"] = a.get("MatchingIdle", 0) + 1
+        a["CpusPending"] = a.get("CpusPending", 0) + cpus
+        by_tier = _ensure(a, "idle_by_tier")
+        for t in {site_tier(x) for x in job.get("_desired_sites_list", ())}:
+            if t:
+                by_tier[t] = by_tier.get(t, 0) + cpus
+    elif status == 5:
+        a["Held"] = a.get("Held", 0) + 1
+
+
+def _rss(job):
+    """The most memory a job used, KiB: the exact ResidentSetSize_RAW,
+    else the schedd's ResidentSetSize, rounded up by as much as 25%."""
+    raw = job.get("ResidentSetSize_RAW")
+    return raw if isinstance(raw, (int, float)) and raw > 0 \
+        else job.get("ResidentSetSize")
+
+
 def _job_health(view, job, status, cpus, request):
     """A production job's holds, restarts and memory (spec M7, M4), into
     view["_health"][request]: held jobs by hold code (with one reason's
     text), site and subtask; idle and running jobs started before; and
-    running jobs' memory used (ResidentSetSize, the most seen) against
+    running jobs' memory used (ResidentSetSize_RAW, the most seen) against
     asked, by subtask and memory asked."""
     subtask = job.get("WMAgent_SubTaskName") or request
     if status == 5:
@@ -437,7 +496,7 @@ def _job_health(view, job, status, cpus, request):
         return
     m = _ensure(view, "_health", request, "memory", subtask, str(int(asked)))
     m["running"] = m.get("running", 0) + 1
-    rss = job.get("ResidentSetSize")
+    rss = _rss(job)
     if isinstance(rss, (int, float)) and rss > 0:
         used = int(rss // 1024)
         m["measured"] = m.get("measured", 0) + 1
@@ -445,6 +504,19 @@ def _job_health(view, job, status, cpus, request):
         m["used_mb_max"] = max(m.get("used_mb_max", 0), used)
         hist = m.setdefault("hist", [0] * MEMORY_BUCKETS)
         hist[_memory_bucket(used, asked)] += 1
+
+
+# a job's claim to give its request's metadata: main before special jobs,
+# the first step (the shortest subtask path) before later ones, then by
+# name, so every cycle picks the same job
+_RANK_LAST = (2, 99, "")
+
+
+def _meta_rank(job, subtask):
+    prio = job.get("JobPrio") or 0
+    special = 1 if isinstance(prio, (int, float)) and \
+        prio >= SPECIAL_JOB_PRIO else 0
+    return (special, str(subtask).count("/"), str(subtask))
 
 
 def _merge_partial(dst, src):
@@ -461,7 +533,13 @@ def _merge_partial(dst, src):
             dst[k] = v
             continue
         d = dst[k]
-        if isinstance(v, dict) and isinstance(d, dict):
+        if k == "_metadata" and isinstance(v, dict) and isinstance(d, dict):
+            # one job's attributes, never a sum of workers' (memory, wall
+            # time and disk were added up per worker before 2026-12-07)
+            if tuple(v.get("_rank", _RANK_LAST)) < tuple(
+                    d.get("_rank", _RANK_LAST)):
+                dst[k] = v
+        elif isinstance(v, dict) and isinstance(d, dict):
             _merge_partial(d, v)
         elif isinstance(v, int) and isinstance(d, int):
             if k in _MIN_INT_KEYS:
@@ -620,6 +698,9 @@ def _worker_process_chunk(chunk):
 
         state._aggregate_globalview(snap["globalview"], job, status, cpus)
         n_gv += 1
+        label = job.get("AccountingGroup")
+        if isinstance(label, str) and label:
+            _account_label(snap["globalview"], job, status, cpus, label)
 
         request = job.get("WMAgent_RequestName")
         if request:
@@ -681,6 +762,14 @@ class State:
         # "used_over_asked", "hist", "seen")
         self.memory_peak = {}
         self.memory_finished = {}
+        # requests' campaign and release (_flush_health), kept after they
+        # leave the pool with their memory
+        self.request_meta = {}
+        # since when per-subtask completions and finished jobs' memory are
+        # counted: windows that started later cover less than their label
+        # (the request page, the MCP's finish); kept with the state
+        self.counting_since = {"subtask_completions": int(time.time()),
+                               "finished_memory": int(time.time())}
         # Completions counted while still in the queue (JobStatus 4):
         # {schedd: {"cluster.proc": CompletionDate}}. Their history
         # records are skipped. Saved with the watermarks.
@@ -730,7 +819,7 @@ class State:
         self._restored_last_cycle = 0
 
     def update(self, jobs, summary_ads, factory_data, accounting_ads=None,
-               unclaimed_by_tier=None):
+               unclaimed_by_tier=None, negotiator_cycles=None):
         """Rebuild snapshot from fresh data.
 
         One pass through all jobs, routing each to the relevant views
@@ -853,7 +942,8 @@ class State:
         t_fact = time.time()
         # --- Accounting ads → globalview ---
         self._process_accounting_ads(snap, accounting_ads or [],
-                                     unclaimed_by_tier or {})
+                                     unclaimed_by_tier or {},
+                                     negotiator_cycles or {})
         t_acct = time.time()
         log.info(
             "update post-loop: summary=%.1fs factory=%.1fs accounting=%.1fs",
@@ -944,9 +1034,15 @@ class State:
         _ensure_counts(st)
         _add_counts(st, status, cpus)
 
-        # per-request metadata (capture once from first job)
+        # per-request metadata, from its first step's main jobs: a
+        # TaskChain job carries only its own step's campaign and release,
+        # and special jobs none. Taking whichever job came first filed 41
+        # of 60 TaskChains under a later step (review 2026-12-06)
         req_meta = _ensure(view["workflows"], request, "_metadata")
-        if not req_meta:
+        rank = _meta_rank(job, subtask)
+        if not req_meta or rank < tuple(req_meta.get("_rank", _RANK_LAST)):
+            req_meta.clear()
+            req_meta["_rank"] = list(rank)
             for attr in ("CMS_JobType", "CMS_RequestType",
                          "CMS_CampaignName", "CMS_Type",
                          "CMSSW_Versions", "OriginalMaxWallTimeMins",
@@ -1379,10 +1475,13 @@ class State:
             "Idle": total_idle,
             "Held": total_held,
             "Sites": len(site_summaries),
+            "Factories": factory_data.get("factories", []),
         }
 
-    def _process_accounting_ads(self, snap, ads, unclaimed_by_tier=None):
-        """Process negotiator Accounting ads into globalview."""
+    def _process_accounting_ads(self, snap, ads, unclaimed_by_tier=None,
+                                negotiator_cycles=None):
+        """Process negotiator Accounting ads into globalview, with each
+        tier's negotiator's last cycles (query.query_negotiator_cycles)."""
         if not ads:
             return
 
@@ -1426,13 +1525,19 @@ class State:
                     "WeightedResourcesUsed": ad.get(
                         "WeightedResourcesUsed", 0),
                     "AccumulatedUsage": ad.get("AccumulatedUsage", 0),
-                    "SubmitterLimit": ad.get("SubmitterLimit", 0),
+                    # missing when the user did not negotiate (no idle
+                    # jobs): not a fair share of 0
+                    "SubmitterLimit": ad.get("SubmitterLimit"),
+                    # its share of the group's cores in the negotiator's
+                    # first pass: limit / share is the group's allocation
+                    "SubmitterShare": ad.get("SubmitterShare"),
                 })
 
         snap["globalview"]["accounting"] = {
             "groups": groups,
             "users": users,
             "unclaimed_by_tier": unclaimed_by_tier or {},
+            "cycles": negotiator_cycles or {},
         }
 
     # --- Step 9: Exit code collection ---
@@ -1555,8 +1660,7 @@ class State:
                         "ts": int(completion),
                         "wall": round(job.get(
                             "RemoteWallClockTime", 0)),
-                        "rss_mb": round(job.get(
-                            "ResidentSetSize", 0) / 1024),
+                        "rss_mb": round((_rss(job) or 0) / 1024),
                         "disk_mb": round(job.get(
                             "DiskUsage", 0) / 1024),
                         "req_mem": job.get("RequestMemory", 0),
@@ -1653,7 +1757,7 @@ class State:
     def _add_finished_memory(self, request, subtask, job, failed):
         """A finished job's memory used against asked (spec M4)."""
         asked = job.get("RequestMemory")
-        rss = job.get("ResidentSetSize")
+        rss = _rss(job)
         if not (isinstance(asked, (int, float)) and asked > 0
                 and isinstance(rss, (int, float)) and rss > 0):
             return
@@ -1733,14 +1837,18 @@ class State:
 
         # Lifetime (prodview only, not time-bucketed)
         if view == "prodview":
+            # "first": its first completion counted, set only when the
+            # entry starts (an older entry's start is unknown)
             lt = self.efficiency_lifetime.setdefault(
                 workflow, {"cpu": 0, "wall_cpus": 0,
-                           "slot_ok": 0, "slot_all": 0})
+                           "slot_ok": 0, "slot_all": 0,
+                           "first": int(minute)})
             lt["cpu"] += cpu
             lt["wall_cpus"] += wall_cpus
             lt["slot_all"] += slot
             if is_ok:
                 lt["slot_ok"] += slot
+            lt["last"] = max(lt.get("last", 0), int(minute))
 
     def _prune_exit_detail_window(self):
         """Remove exit code detail buckets older than the rolling window."""
@@ -2371,6 +2479,9 @@ class State:
                         "cpu_hours": round(lt_eff["cpu"] / 3600, 1),
                         "wall_cpu_hours": round(
                             lt_eff["wall_cpus"] / 3600, 1),
+                        # its first completion counted: entries saved
+                        # before 2026-12-06 have none
+                        "since": lt_eff.get("first"),
                     }
                 if w7d.get("total", 0):
                     eff7d = wf_eff.get("7d", {})
@@ -2882,10 +2993,13 @@ class State:
             "exit_codes_by_subtask": self.exit_codes_by_subtask,
             # with the watermarks, so a restart counts no job twice
             "memory_finished": self.memory_finished,
+            "counting_since": self.counting_since,
             "failed_job_records": self.failed_job_records,
             "efficiency": self.efficiency,
             "efficiency_by_site": self.efficiency_by_site,
             "efficiency_lifetime": self.efficiency_lifetime,
+            # 2: "first" only on entries that started with it
+            "efficiency_lifetime_version": 2,
         })
         legacy = os.path.join(basedir, _EXIT_CODE_STATE_JSON)
         if os.path.exists(legacy):
@@ -2907,6 +3021,18 @@ class State:
                 self.exit_codes_by_site = data.get("exit_codes_by_site", {})
                 self.exit_codes_by_subtask = data.get(
                     "exit_codes_by_subtask", {})
+                # states saved before 2026-12-06 lack it: the oldest
+                # subtask bucket is when counting started (memory_finished
+                # began with it)
+                since = data.get("counting_since")
+                if not since:
+                    oldest = min((ts for sts in
+                                  self.exit_codes_by_subtask.values()
+                                  for b in sts.values() for ts in b),
+                                 default=int(time.time()))
+                    since = {"subtask_completions": oldest,
+                             "finished_memory": oldest}
+                self.counting_since = since
                 if "memory_finished" in data:
                     self.memory_finished = data["memory_finished"]
                 self.failed_job_records = data.get("failed_job_records", {})
@@ -2914,6 +3040,11 @@ class State:
                 self.efficiency_by_site = data.get("efficiency_by_site", {})
                 self.efficiency_lifetime = data.get("efficiency_lifetime",
                                                     {})
+                # saved before version 2: a "first" there was set on old
+                # entries at their first completion after an upgrade
+                if data.get("efficiency_lifetime_version", 1) < 2:
+                    for lt in self.efficiency_lifetime.values():
+                        lt.pop("first", None)
                 self._prune_exit_code_window()
                 self._prune_exit_detail_window()
             elif os.path.exists(legacy):
@@ -3266,17 +3397,23 @@ class State:
                 del entities[e]
             self._ts_dead.setdefault(view, set()).update(dead_entities)
 
-        # Prune efficiency_lifetime for workflows no longer in snapshot
-        active_wfs = set(self.snapshot.get("prodview", {}).get(
-            "workflows", {}).keys())
-        if active_wfs:
-            dead = [wf for wf in self.efficiency_lifetime
-                    if wf not in active_wfs]
-            for wf in dead:
-                del self.efficiency_lifetime[wf]
-            if dead:
-                log.info("pruned %d inactive workflows from "
-                         "efficiency_lifetime", len(dead))
+        # Prune efficiency_lifetime by time since the request's last
+        # completion. Pruning requests absent from one snapshot reset
+        # requests between batches of jobs, or behind a failed schedd
+        # query, while they still ran (review 2026-12-06). Entries saved
+        # before then carry no "last": they start the clock now.
+        now = int(time.time())
+        dead = []
+        for wf, lt in self.efficiency_lifetime.items():
+            lt.setdefault("last", now)
+            if now - lt["last"] > LIFETIME_KEEP:
+                dead.append(wf)
+        for wf in dead:
+            del self.efficiency_lifetime[wf]
+        if dead:
+            log.info("pruned %d workflows without completions for %d days "
+                     "from efficiency_lifetime", len(dead),
+                     LIFETIME_KEEP // 86400)
 
     # --- Step 7: Persistence ---
 
@@ -3307,9 +3444,19 @@ class State:
                 for key in ("Running", "MatchingIdle",
                             "CpusInUse", "CpusPending"):
                     pts = ts_summary.get(key, {"t": [], "v": []})
-                    vals = [v for t, v in zip(pts["t"], pts["v"])
-                            if t >= cutoff]
-                    out[key] = round(sum(vals) / len(vals)) if vals else 0
+                    tv = [(t, v) for t, v in zip(pts["t"], pts["v"])
+                          if t >= cutoff]
+                    # weighted by the time each point stands for: points
+                    # older than 3.5 days are hourly, newer ones 5-minute,
+                    # and a plain mean gave each the same weight
+                    num = den = 0.0
+                    for i, (t, v) in enumerate(tv):
+                        nxt = tv[i + 1][0] if i + 1 < len(tv) else now_avg
+                        w = max(0.0, min(nxt - t, 3600))
+                        num += v * w
+                        den += w
+                    out[key] = (round(num / den) if den else
+                                round(tv[-1][1]) if tv else 0)
                 avgs[wlabel] = out
 
             summary_out = {
@@ -3353,7 +3500,13 @@ class State:
                         "users": acct.get("users", {}),
                         "unclaimed_by_tier": acct.get(
                             "unclaimed_by_tier", {}),
+                        "cycles": acct.get("cycles", {}),
                     })
+                # every job counted by its accounting label (the group page)
+                _atomic_json(os.path.join(basedir, "accounting_users.json"), {
+                    "updated": self.updated,
+                    "users": view_data.get("acct_users", {}),
+                })
 
             if view == "analysisview":
                 wf_out = {
@@ -3436,11 +3589,12 @@ class State:
                         if wins:
                             wf_out[req][st_name]["_completion"] = wins
 
-            _atomic_json(os.path.join(basedir, "totals.json"), {
-                "updated": self.updated,
-                "totals": view_data.get("totals", {}),
-                "workflows": wf_out,
-            })
+            out = {"updated": self.updated,
+                   "totals": view_data.get("totals", {}),
+                   "workflows": wf_out}
+            if view == "prodview":
+                out["counting_since"] = self.counting_since
+            _atomic_json(os.path.join(basedir, "totals.json"), out)
 
             # Per-request detail files + per-site reverse index
             wf_source = (view_data.get("workflows", {})
@@ -3769,17 +3923,26 @@ class State:
                         | set(self.memory_finished)):
             r = dict(health.get(request, {}))
             meta = workflows.get(request, {}).get("_metadata", {})
-            if meta.get("CMS_CampaignName"):
-                # its first step's (trends.campaign_of), and all steps'
-                r["campaign"] = str(meta["CMS_CampaignName"]).split(",")[0]
-                r["campaigns"] = meta["CMS_CampaignName"]
-            if meta.get("CMSSW_Versions"):
-                r["cmssw"] = meta["CMSSW_Versions"]
+            # its first step's campaign and release, kept after it leaves
+            # (its finished jobs' memory stays under them, not "unknown");
+            # a first-step job's value replaces one from a later step
+            known = self.request_meta.setdefault(request, {})
+            first_step = meta.get("_rank", [1, 99])[:2] == [0, 2]
+            if meta.get("CMS_CampaignName") and (
+                    first_step or "campaign" not in known):
+                known["campaign"] = str(
+                    meta["CMS_CampaignName"]).split(",")[0]
+            if meta.get("CMSSW_Versions") and (
+                    first_step or "cmssw" not in known):
+                known["cmssw"] = meta["CMSSW_Versions"]
+            r.update(known)
             if request in self.memory_peak:
                 r["memory_peak"] = self.memory_peak[request]
             if request in self.memory_finished:
                 r["memory_finished"] = self.memory_finished[request]
             out[request] = r
+        for request in set(self.request_meta) - set(out):
+            del self.request_meta[request]
         _atomic_json(os.path.join(basedir, "health.json"),
                      {"updated": now, "memory_buckets_pct": 10,
                       "requests": out})
@@ -3796,6 +3959,8 @@ class State:
         for request, r in data.get("requests", {}).items():
             if r.get("memory_peak"):
                 self.memory_peak[request] = r["memory_peak"]
+            self.request_meta[request] = {
+                k: r[k] for k in ("campaign", "cmssw") if r.get(k)}
             if finished and r.get("memory_finished"):
                 self.memory_finished[request] = r["memory_finished"]
 

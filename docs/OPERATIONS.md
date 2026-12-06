@@ -125,8 +125,9 @@ without a certificate warning.
 `gwmsmon-mcp` (`src/gwmsmon/mcp.py`) answers MCP clients at
 `https://cms-gwmsmon.cern.ch:8443/mcp`, from CERN only and with no sign-in: CERN's perimeter
 firewall opens 80 and 443 to vocms860, not 8443. The pages and their SSO stay on 443, which
-does not serve `/mcp`. It reads prodview's files, keeps nothing and writes nothing. Its tools
-are for the Ops Console and for people in P&R and Computing Operations (`spec-gwmsmon-mcp.md`).
+does not serve `/mcp`. It reads the files of all five views, keeps nothing and writes nothing.
+Its tools are by gwmsmon's own entities, for any agent or person; the Ops Console is the first
+user (`spec-gwmsmon-mcp.md`).
 
 The tools follow gwmsmon's own entities, over all five views (production, analysis, global,
 pool, factory), like the website: a summary by default, more with `include=`. gwmsmon is not
@@ -141,16 +142,18 @@ replaced on 2026-12-05; what they gave is in these.
 | `site(name, view="production", include="")` | A site: what runs and waits, by priority and category, completions and efficiency, free cores and why, pilots, drop, stuck work. `include=requests,failures,pilots,free_cores,history`; `view="factory"`: its entries |
 | `schedd(name)` | A schedd: jobs by universe, limit and how close, duty cycle, transfer queues, held by hold code, service jobs, top tasks, gwmsmon's queries to it |
 | `user(name, view="analysis")` | A user: CRAB tasks (analysis), all jobs by task and group (global), over all schedds (pool) |
-| `list(what, view, state, sort, min_priority, campaign, site, code, hours, days, limit, min_hours, max_running_share)` | Find and rank: `requests` (`state="waiting"`: high-priority waiting with the reason; `state="left"`: left the pool), `sites`, `schedds`, `users`, `campaigns`, `exit_codes`, `failed_jobs` (at a site), `groups`, `tiers` |
+| `list(what, view, state, sort, min_priority, campaign, site, code, hours, days, limit, min_hours, max_running_share)` | Find and rank: `requests` (`state="waiting"`: high-priority waiting with the reason; `state="left"`: left the pool), `sites`, `schedds`, `users`, `campaigns` and `releases` (with main jobs' memory used against asked), `exit_codes`, `failed_jobs` (at a site), `groups`, `tiers` |
 | `history(entity, view="production", hours=24, step="")` | Any series: `pool`, `request:`, `site:`, `schedd:`, `priority:`, `campaign:`, `fairshare:`; 30 days from the in-memory series, longer (or per hour/day/week) from the long history |
 | `gwmsmon()` | The service: a guide to the tools, freshness of each part, collector state, retention, its load on the pool and back-off |
 
 Default answers are a few thousand to about 18,000 characters; `include=all` can reach 70,000
-(a large request or site). `request` keeps the reason and `why_idle` first and the history last,
+(a large request or site). `max_chars` (on `overview`, `request`, `site`, `list`) cuts an answer
+from its end, lists first, and names what it left out (`left_out`). `request` keeps the reason and `why_idle` first and the history last,
 and gives a site's idle counts only where they differ from the request's.
 
 Main (processing) jobs and special jobs (Merge, Cleanup, LogCollect, `JobPrio` of 10,000,000
-and more) are kept apart throughout. The transport is MCP's Streamable HTTP, stateless, JSON
+and more) are kept apart in requests, reasons and per-priority counts; overview totals, site
+counts and campaigns add them together and say so. The transport is MCP's Streamable HTTP, stateless, JSON
 answers only (GET gives 405). It is written out in the module because the MCP Python SDK needs
 Python 3.10 and RHEL9 runs 3.9. Limits (audit 2026-12-05): `Content-Type: application/json`
 only (415), an `Origin` header only from cms-gwmsmon.cern.ch, vocms860.cern.ch or localhost
@@ -179,7 +182,7 @@ Ports opened by hand with `nft` are lost at the next Puppet change to the rules 
 
 ```bash
 curl -s -H 'Content-Type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"pool","arguments":{"hours":1}}}' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"overview","arguments":{"view":"pool"}}}' \
   https://cms-gwmsmon.cern.ch:8443/mcp
 # from outside CERN this must time out
 ```
@@ -223,20 +226,25 @@ Load on the pool, kept low:
   one that never answers are killed (the bindings set no timeouts). Requests it could not read
   are listed with why in `why_idle.json` (`skipped`), which the MCP's `not_analysed` gives.
 - Pilots the `START` cache misses are read by name in the same run (at most 2000).
-- A run takes 1.5 to 2 minutes, mostly the collector's own pace. Memory about 2.5 GB (logged
+- A run takes about 2.5 minutes, mostly the collector's own pace. Memory about 2.7 GB (logged
   as max RSS; `MemoryMax=4G`), `TimeoutStartSec=20min`.
 
 The reason (`reason` in the MCP's `request` and `list(what="requests", state="waiting")`, and on the pages), for requests
 with idle main jobs only, is gwmsmon's reading of these facts by fixed rules (`REASON_RULES`
-and `_reason` in `mcp.py`), with the rule that decided it and the facts beside it: just
-submitted (idle under an hour; not claimed when the idle time is unknown), no slots at its
-sites, no pilot fits, refused by HTCondor's matching (no slot fits now and the pilot's START
-or the job's Requirements refuse it on those that pass the checks), no slot fits now, free
-slots fit but a schedd holds jobs back (its running-job limit, duty cycle, input transfers,
-from poolview; schedds of unknown state are named), free slots fit but not matched yet, or
-fitting slots full; detailed by what runs at the sites with fitting slots (all of each site,
-not only those slots), a restriction, pilots queued at its sites (factoryview) and sites not
-visible.
+and `_reason` in `mcp.py`, spec section 5), decided on the slots so that requests sharing
+slots read alike, with the rule that decided it and the facts beside it: just submitted,
+starting (running cores rising fast), its sites not visible (HEPCloud, the volunteer pool), no
+slots at its sites, no pilot fits (attribute checks and HTCondor's matching on the empty pilot),
+schedd holds jobs back (schedds with half its idle jobs at a limit), then with free capacity
+(counted in jobs of its shape): fair share limited (the tiers' negotiators' own report), others
+compete for it (same or higher priority, by their own matching), not matched (free in the
+previous run too); then refused by HTCondor's matching, no slot fits now, or fitting slots busy.
+Details: what runs at the sites with fitting slots (whole sites), holes of its size rare,
+restriction, pilots queued at its sites (FNAL and CERN factories), fair share, sites not
+visible. Why-idle facts per configuration (2026-12-07): `free_jobs`, `slots_fit_busy`,
+`pilots_refused_by_matching`, `idle_by_schedd`, `accounting_group`; I/O slots are left out for
+jobs that ask for none; a job without `MaxWallTimeMins` is checked at 16 hours, as `START` does;
+`DynamicSlot` is fetched with the slots.
 
 Also each run (spec M2, M11):
 - `what_if` per configuration: the slots and pilots that would fit with less memory (its jobs'
@@ -247,6 +255,12 @@ Also each run (spec M2, M11):
   line per run, kept while it is analysed and 14 days after; `request(include="why_idle")` gives up to 48 points.
 - `load` in `why_idle.json`: its own queries (M13). A run is skipped, the last answer kept and
   marked `run_skipped`, when a collector reports dropped queries.
+- `prodview/pilots.json`: the pilot inventory of the whole pool (each pilot by its largest slot,
+  I/O slots apart): the slots it reads at the jobs' sites, and one more query for the pilots
+  elsewhere (`SlotType =!= "Dynamic"`, 15 attributes, about 7,500 ads: 3,700 pilots and as many
+  I/O slots; `why_idle_pilots` in the
+  load). It feeds the what-if `more_sites` (pilots at sites not in the job's list that could take
+  it, and those with the room free now), `site()`, `overview()`, and the global view's page.
 
 ```bash
 sudo systemctl start gwmsmon-why-idle     # run now
@@ -286,11 +300,45 @@ query of its own beyond four attributes on the unclaimed-slot query (`Memory`,
 - `free_cores.json` (M1): unclaimed cores by site (I/O slots apart) and why they stay free
   against the idle production jobs that may run there.
 - `health.json` (M7, M4): from the job query, which also reads `HoldReason`, `NumJobStarts` and
-  `ResidentSetSize` (sent only for jobs that have them). Finished jobs' memory and the
+  `ResidentSetSize_RAW` (exact; `ResidentSetSize` is rounded up by as much as 25%, sent only for
+  jobs that have them). Finished jobs' memory and the
   per-subtask completions are saved with the exit-code state, so a restart counts no job twice
   and loses none.
 
 A failure here is logged (`trends failed`) and never stops the cycle.
+
+On the website (2026-12-05, a prototype for the owner's review): the production overview's
+Attention tab, request pages' Finish and Job Health sections and what-ifs and history in Why Idle,
+site pages' Pilots and Free Cores, the pool view's gwmsmon's Load on the Pool, the global view's
+Pilots in the Pool, and `/prodview/campaigns`, `/prodview/releases`, `/prodview/finished`. They
+call the MCP's functions, so the pages and the MCP give the same answers.
+
+Global view group pages (`/globalview/group/<group>`, 2026-12-06): all tiers, each tier
+(`?tier=T1` or `#acct-T1`) and, when the group runs there, the sites outside the tiers' negotiators
+(`?tier=outside`: HEPCloud and the volunteer site, from the running jobs), as tabs of the
+Accounting users section (the rest of the page does not change). Each tier's tab says the
+group's share there and why its fair share is what it is; no verdict words (1% off and 50%
+off are not the same alarm: the numbers say it). Accounting users come from two files:
+`globalview/accounting.json` (the negotiators' records per tier: cores used, priority, factor,
+`SubmitterLimit` (null when the user did not negotiate) and `SubmitterShare`; and `cycles`, each
+tier's negotiator's last 3 cycles from its own ad: time, matches, and
+`LastNegotiationCycleSubmittersShareLimit`, the submitters it stopped at their fair-share limit
+while they still had idle jobs that fit a free slot) and `globalview/accounting_users.json`
+(every vanilla job by its `AccountingGroup`, CRAB or not: jobs and cores running, idle and held,
+the idle cores by each tier the job's sites allow, the cores running outside the tiers by site).
+
+A user's status at a tier: **stopped by fair share** (the tier's negotiator named it in its last
+cycle), **allowed, no free slot matched** (idle jobs that may run there, not named), **no idle
+jobs for the tier**, or no report from that negotiator. On the All tiers tab it marks the tier's
+cores cell: a tint, a glyph (■ stopped, □ no slot matched, ? no report) and words hidden for
+screen readers, so colour is never alone (design/accessibility-group-page-tier-states.md); the tier
+tabs say it in words. **Allowed** per group and tier is the
+negotiator's allocation in the last round the group negotiated: any of its users' limit / share.
+Limits and "room" are not shown: the published limit is from the first pass of a round only, and
+the cores a user gets depend on later passes and rounds (see the page's "How fair share works").
+The negotiator ads are read once per collector cycle (one small query per negotiator collector);
+CERN's negotiator cycles every ~36 s, so its 3 cycles cover about 2 minutes. A text or blank
+cell sorts last in either direction in every sortable table.
 
 ## EOS Log Access
 

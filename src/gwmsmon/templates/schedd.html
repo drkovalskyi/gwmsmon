@@ -62,11 +62,11 @@
       <td>{{ "%.1f"|format(schedd_data.get('MonitorSelfCPUUsage', 0)) }}%</td>
     </tr>
     <tr>
-      <td style="font-weight:600" title="Jobs started in the most recent 5-min window">Jobs started (recent)</td>
+      <td style="font-weight:600" title="Jobs started in the schedd's recent statistics window (HTCondor's default is 20 minutes)">Jobs started (recent)</td>
       <td>{{ schedd_data.get('RecentJobsStarted', 0)|fmt }}</td>
     </tr>
     <tr>
-      <td style="font-weight:600" title="Jobs that finished running in the most recent 5-min window">Jobs completed (recent)</td>
+      <td style="font-weight:600" title="Jobs that finished running in the schedd's recent statistics window (HTCondor's default is 20 minutes)">Jobs completed (recent)</td>
       <td>{{ schedd_data.get('RecentJobsCompleted', 0)|fmt }}</td>
     </tr>
     <tr>

@@ -32,7 +32,7 @@
   </tr></thead>
   <tbody>
   <tr>
-    <td style="font-weight:600">Current (3h)</td>
+    <td style="font-weight:600" title="Jobs and cores now; completed, failed and efficiency over the last 3 hours">Now (finished: 3 h)</td>
     <td style="text-align:right" id="stat-running">{{ totals.get('Running', 0)|fmt }}</td>
     <td style="text-align:right" id="stat-idle">{{ totals.get('MatchingIdle', 0)|fmt }}</td>
     <td style="text-align:right" id="stat-cpus-use">{{ totals.get('CpusInUse', 0)|fmt }}</td>
@@ -76,6 +76,7 @@
   <button class="tab-btn active" data-tab="tab-overview">Overview</button>
   <button class="tab-btn" data-tab="tab-priority">CPU Priority</button>
   <button class="tab-btn" data-tab="tab-hpidle">High-Priority Idle</button>
+  {% if view == 'prodview' %}<button class="tab-btn" data-tab="tab-attention">Attention</button>{% endif %}
   <button class="tab-btn" data-tab="tab-completion">Completion</button>
 </div>
 
@@ -295,6 +296,21 @@
   </div>
 </details>
 
+{% if view == 'globalview' and pilot_inv and pilot_inv.sites %}
+{% set pt = pilot_inv.totals %}
+<h2>Pilots in the Pool</h2>
+<p class="section-note">Every pilot in the global and CERN pools (not HEPCloud), counted once by its largest slot, every 30 minutes: {{ pt.pilots|fmt }} pilots with {{ pt.cores|fmt }} cores at {{ pt.sites }} sites, {{ pt.free_cores|fmt }} cores free; {{ pt.io_slots|fmt }} I/O slots (1 core, for jobs that ask for one) apart.</p>
+<div class="table-scroll">
+<table class="data-table compact sortable" data-sort-default="2:desc">
+  <thead><tr><th>Site</th><th data-sort="num">Pilots</th><th data-sort="num">Cores</th><th data-sort="num">Memory (GB)</th><th data-sort="num">Free cores</th><th data-sort="num">I/O slots</th><th data-sort="num">Static</th><th data-sort="num">Retiring</th><th>Most common sizes (cores: pilots)</th></tr></thead>
+  <tbody>
+  {% for site, r in pilot_inv.sites.items() %}
+  <tr><td><a href="/globalview/site/{{ site }}">{{ site }}</a></td><td style="text-align:right">{{ r.pilots|fmt }}</td><td style="text-align:right">{{ r.cores|fmt }}</td><td style="text-align:right">{{ r.memory_gb|fmt }}</td><td style="text-align:right">{{ r.free_cores|fmt }}</td><td style="text-align:right">{{ r.io_slots|fmt }}</td><td style="text-align:right">{{ r.static_pilots|fmt }}</td><td style="text-align:right">{{ r.retiring|fmt }}</td><td>{% for c, n in r.pilots_by_cores.items() %}{{ c }}: {{ n|fmt }}{% if not loop.last %}, {% endif %}{% endfor %}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% endif %}
 {% if view == 'prodview' %}
 </div>{# end tab-overview #}
 
@@ -357,7 +373,7 @@
     {% for p, lbl in [(110000, '110K'), (85000, '85K'), (0, 'any')] %}<a href="?wprio={{ p }}#tab-hpidle" {% if idle_hp.min_priority == p %}style="font-weight:700"{% endif %}>{{ lbl }}</a>{% if not loop.last %} | {% endif %}{% endfor %}
     with idle main jobs (special jobs apart): {{ idle_hp.n_requests }} requests, {{ idle_hp.idle_cores|fmt }} CPUs pending of production's {{ idle_hp.production.idle_cores|fmt }}.
     <b>Waiting</b>: {{ idle_hp.n_waiting }} of them run at most 5% of their CPUs. Idle since: idle jobs without a break.
-    The reason is gwmsmon's reading of the why-idle job's figures (every 30 minutes, for requests at or above 85000) for the request's largest configuration, by fixed rules; the request page has every configuration and the facts.
+    The reason is gwmsmon's reading of the why-idle job's figures (every 30 minutes, for requests at or above 85000) by fixed rules on the slots, shown for the request's largest configuration; the Bottleneck Summary counts each configuration's idle CPUs under its own reason. The request page has every configuration and the facts.
     {% if idle_hp.why_age is not none %}<br>Slot snapshot {{ (idle_hp.why_age / 60)|round|int }} minutes old{% if idle_hp.why_age > 5400 %} &mdash; <b class="warn">stale: the why-idle job may have stopped, treat the reasons as unknown</b>{% endif %}.{% endif %}
   </p>
   {% if idle_hp.by_reason %}
@@ -387,9 +403,9 @@
       <th data-sort="num">Idle Since (h)</th>
       <th data-sort="num">Waiting (h)</th>
       <th>Reason</th>
-      <th data-sort="num">Slots Fit</th>
-      <th data-sort="num">Free</th>
-      <th data-sort="num">Pilots Fit</th>
+      <th data-sort="num" title="Jobs of its shape the free slots it fits hold (a free 100-core pilot holds many)">Free (jobs)</th>
+      <th data-sort="num" title="Slots of its shape running other jobs: not room">Busy slots</th>
+      <th data-sort="num" title="Pilots at its sites that could take it once empty, by HTCondor's own matching">Pilots Fit</th>
       <th data-sort="num">Sites</th>
       <th data-sort="num">Special CPUs</th>
     </tr></thead>
@@ -407,8 +423,8 @@
       <td style="text-align:right" class="{% if r.waiting_hours_5pct is defined %}warn{% endif %}">{% if r.waiting_hours_5pct is defined %}{{ r.waiting_hours_5pct }}{% endif %}</td>
       <td class="reason-cell"><b>{{ r.reason.title }}</b>{{ reason_points(r.reason) }}</td>
       {% if w %}
-      <td style="text-align:right">{{ w.slots_fit|fmt }}</td>
-      <td style="text-align:right" class="{% if not w.slots_fit_free %}warn{% endif %}">{{ w.slots_fit_free|fmt }}</td>
+      <td style="text-align:right" title="in {{ w.slots_fit_free|fmt }} free slots">{{ w.free_jobs|fmt }}</td>
+      <td style="text-align:right">{{ w.slots_fit_busy|fmt }}</td>
       <td style="text-align:right" title="of {{ w.pilots_at_sites|fmt }} pilots at its sites">{{ w.pilots_could_fit|fmt }}</td>
       {% else %}
       <td></td><td></td><td></td>
@@ -424,6 +440,82 @@
   <p class="section-note">Not available: gwmsmon's production data could not be read.</p>
   {% endif %}
 </div>{# end tab-hpidle #}
+
+{% if view == 'prodview' %}
+{% macro entity_link(e) -%}
+{%- set kind, name = e.split(':', 1) -%}
+{%- if kind == 'site' %}<a href="/prodview/site/{{ name }}">{{ name }}</a> (site)
+{%- elif kind == 'schedd' %}<a href="/poolview/schedd/{{ name }}">{{ name }}</a> (schedd)
+{%- else %}<a href="/prodview/request/{{ name|urlencode }}">{{ name }}</a>{% endif -%}
+{%- endmacro %}
+{% set free_labels = {'fits_idle_jobs': 'Idle jobs fit them', 'not_enough_idle_work': 'More than the idle jobs that fit need', 'no_idle_job': 'No idle production job may run there', 'too_few_cores': 'Too few cores', 'too_little_memory': 'Too little memory', 'pilot_ends_too_soon': 'Pilot ends too soon'} %}
+<div class="tab-pane" id="tab-attention">
+  <h2>What Needs Attention</h2>
+  <p class="section-note">From gwmsmon's own figures, each cycle (every 5 minutes). See also <a href="/prodview/campaigns">Campaigns</a>, <a href="/prodview/releases">Releases</a> (memory used against asked) and <a href="/prodview/finished">Finished requests</a>.</p>
+  {% if attention %}
+  <h3>Running far below normal ({{ attention.drops|length }})</h3>
+  <p class="section-note">Production cores of a site, schedd or request under half of their normal, and at least 1,000 cores below it (500 for a request). The normal is the median at the same hour of the week once two weeks are known (from 2026-12-19), else of the last 24 hours (6 for a request).</p>
+  {% if attention.drops %}
+  <table class="data-table compact sortable" data-sort-default="1:asc">
+    <thead><tr><th>Where</th><th data-sort="num">CPUs Use</th><th data-sort="num">Normal</th><th>Normal from</th><th>Since</th></tr></thead>
+    <tbody>{% for d in attention.drops %}<tr><td>{{ entity_link(d.entity) }}</td><td style="text-align:right">{{ d.running_cores|fmt }}</td><td style="text-align:right">{{ d.normal|fmt }}</td><td>{{ d.basis }}</td><td>{{ d.since }}</td></tr>{% endfor %}</tbody>
+  </table>
+  {% endif %}
+  <h3>Idle work at sites that run nothing ({{ attention.stuck_at_sites_running_nothing|length }})</h3>
+  {% if attention.stuck_at_sites_running_nothing %}
+  <table class="data-table compact">
+    <thead><tr><th>Sites</th><th data-sort="num">Idle jobs</th><th data-sort="num">CPUs Pend</th><th>Requests</th></tr></thead>
+    <tbody>{% for g in attention.stuck_at_sites_running_nothing %}<tr><td>{% for s in g.sites %}<a href="/prodview/site/{{ s }}">{{ s }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</td><td style="text-align:right">{{ g.idle_jobs|fmt }}</td><td style="text-align:right">{{ g.idle_cores|fmt }}</td><td>{% for r, v in g.requests.items() %}<a href="/prodview/request/{{ r|urlencode }}">{{ r }}</a> ({{ v.priority|fmt }}, {{ v.idle_jobs|fmt }} idle){% if not loop.last %}<br>{% endif %}{% endfor %}{% if g.requests_not_listed %}<br><span class="muted">and {{ g.requests_not_listed }} more</span>{% endif %}</td></tr>{% endfor %}</tbody>
+  </table>
+  {% endif %}
+  <h3>Left the pool in the last day ({{ attention.left_pool|length + attention.get('left_pool_not_listed', 0) }})</h3>
+  <p class="section-note">Requests whose jobs all left the pool and did not come back: finished, or the agents stopped submitting (WMStats tells which). gwmsmon follows requests' lives since 2026-12-05.</p>
+  {% if attention.left_pool %}
+  <table class="data-table compact sortable" data-sort-default="1:desc">
+    <thead><tr><th>Request</th><th>Left</th><th data-sort="num">Priority</th><th>Campaign</th><th data-sort="num">Core-hours</th><th data-sort="num">Most CPUs</th></tr></thead>
+    <tbody>{% for r in attention.left_pool %}<tr><td><a href="/prodview/request/{{ r.request|urlencode }}">{{ r.request }}</a></td><td>{{ r.left }}</td><td style="text-align:right">{{ (r.priority or 0)|fmt }}</td><td>{{ r.campaign or '' }}</td><td style="text-align:right">{{ (r.core_hours or 0)|round|int|fmt }}</td><td style="text-align:right">{{ (r.max_running_cores or 0)|fmt }}</td></tr>{% endfor %}</tbody>
+  </table>
+  {% endif %}
+  <h3>Held jobs ({{ attention.held_totals.jobs|fmt }} in {{ attention.held_totals.requests }} requests)</h3>
+  {% if attention.held %}
+  <table class="data-table compact sortable" data-sort-default="1:desc">
+    <thead><tr><th>Request</th><th data-sort="num">Held</th><th data-sort="num">CPUs</th><th>HTCondor hold codes (jobs)</th></tr></thead>
+    <tbody>{% for h in attention.held %}<tr><td><a href="/prodview/request/{{ h.request|urlencode }}#job-health">{{ h.request }}</a></td><td style="text-align:right">{{ h.jobs|fmt }}</td><td style="text-align:right">{{ h.cores|fmt }}</td><td>{% for c, n in h.top_hold_codes.items() %}{{ c }} ({{ n|fmt }}){% if not loop.last %}, {% endif %}{% endfor %}</td></tr>{% endfor %}</tbody>
+  </table>
+  {% endif %}
+  <h3>Restarted jobs</h3>
+  <p class="section-note">Idle and running jobs that started before (evicted, failed or preempted), by how many earlier starts.</p>
+  {% if attention.restarted %}
+  <table class="data-table compact sortable" data-sort-default="3:desc">
+    <thead><tr><th>Request</th><th data-sort="num">Once</th><th data-sort="num">2-3 times</th><th data-sort="num">4+ times</th><th data-sort="num">Running now</th><th data-sort="num">Idle now</th></tr></thead>
+    <tbody>{% for r in attention.restarted %}<tr><td><a href="/prodview/request/{{ r.request|urlencode }}#job-health">{{ r.request }}</a></td><td style="text-align:right">{{ r.get('1', 0)|fmt }}</td><td style="text-align:right">{{ r.get('2-3', 0)|fmt }}</td><td style="text-align:right">{{ r.get('4+', 0)|fmt }}</td><td style="text-align:right">{{ r.get('running', 0)|fmt }}</td><td style="text-align:right">{{ r.get('idle', 0)|fmt }}</td></tr>{% endfor %}</tbody>
+  </table>
+  {% endif %}
+  {% endif %}
+  {% if free %}
+  {% set ft = free.totals %}
+  <h3>Free cores ({{ ft.free_cores|fmt }})</h3>
+  <p class="section-note">Unclaimed cores of the pilots gwmsmon can see, read each cycle, and why they stay free against the idle production jobs that may run at each site ({{ ft.io_slots|fmt }} I/O slots apart: 1 core, only for jobs that ask for one). "An idle job fits them": matching takes a negotiation cycle, or something gwmsmon does not check (a pilot's own policy) keeps it off.{% if pilot_inv and pilot_inv.totals %} The pool has {{ pilot_inv.totals.pilots|fmt }} pilots with {{ pilot_inv.totals.cores|fmt }} cores.{% endif %}</p>
+  <table class="data-table compact">
+    <thead><tr><th>Why they stay free</th><th data-sort="num">Cores</th><th data-sort="num">Share</th></tr></thead>
+    <tbody>{% for k, v in ft.by_reason.items()|sort(attribute='1', reverse=true) %}<tr><td>{{ free_labels.get(k, k) }}</td><td style="text-align:right">{{ v|fmt }}</td><td style="text-align:right">{{ (100 * v / ft.free_cores)|round(1) if ft.free_cores else 0 }}%</td></tr>{% endfor %}</tbody>
+  </table>
+  <div class="table-scroll">
+  <table class="data-table compact sortable" data-sort-default="1:desc">
+    <thead><tr><th>Site</th><th data-sort="num">Free cores</th><th data-sort="num">Free slots</th><th data-sort="num">Idle jobs that may run</th><th>Why (cores)</th></tr></thead>
+    <tbody>{% for r in free.sites %}<tr><td><a href="/prodview/site/{{ r.site }}">{{ r.site }}</a></td><td style="text-align:right">{{ r.free_cores|fmt }}</td><td style="text-align:right">{{ r.free_slots|fmt }}</td><td style="text-align:right">{{ r.idle_production_jobs_may_run|fmt }}</td><td>{% for k, v in r.free_cores_by_reason.items() if v %}{{ free_labels.get(k, k) }}: {{ v|fmt }}{% if not loop.last %}; {% endif %}{% endfor %}</td></tr>{% endfor %}</tbody>
+  </table>
+  </div>
+  {% if free.weekly_pressure %}
+  <h3>Pressure, week by week</h3>
+  <table class="data-table compact">
+    <thead><tr><th>Week</th><th data-sort="num">CPUs Use</th><th data-sort="num">CPUs Pend</th><th data-sort="num">Free cores</th><th data-sort="num">Hours</th></tr></thead>
+    <tbody>{% for w in free.weekly_pressure %}<tr><td>{{ w.week }}</td><td style="text-align:right">{{ w.avg_running_cores|fmt }}</td><td style="text-align:right">{{ w.avg_idle_cores|fmt }}</td><td style="text-align:right">{{ w.avg_free_cores|fmt }}</td><td style="text-align:right">{{ w.hours }}</td></tr>{% endfor %}</tbody>
+  </table>
+  {% endif %}
+  {% endif %}
+</div>{# end tab-attention #}
+{% endif %}
 
 <div class="tab-pane" id="tab-completion">
   <div class="graphs-row">

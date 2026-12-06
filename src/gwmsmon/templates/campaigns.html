@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}Campaigns — gwmsmon{% endblock %}
+{% block content %}
+<h1>Production Campaigns</h1>
+{% if data %}
+<p class="section-note">Campaigns of the production requests in the pool now (a TaskChain under its first step's campaign): their running and idle cores (main and special jobs), the requests of the campaign that left the pool in the last {{ request.args.get('days', 30) }} days (<a href="?days=7">7</a> | <a href="?days=30">30</a> | <a href="?days=90">90</a>) with their typical time in the pool and core-hours, and the main jobs' memory used against asked. gwmsmon follows requests and memory since 2026-12-05. See also <a href="/prodview/releases">Releases</a> and <a href="/prodview/finished">Finished requests</a>.</p>
+<input type="text" class="table-filter" placeholder="Filter..." data-table="camp-table">
+<div class="table-scroll">
+<table class="data-table sortable" id="camp-table" data-sort-default="2:desc">
+  <thead><tr>
+    <th>Campaign</th><th data-sort="num">Requests</th><th data-sort="num">CPUs Use</th><th data-sort="num">CPUs Pend</th>
+    <th data-sort="num">Finished</th><th data-sort="num">Typical hours</th><th data-sort="num">Typical core-hours</th>
+    <th data-sort="num" title="Running main jobs: median and 95th percentile of memory used/asked">Memory, running (median / 95%)</th>
+    <th data-sort="num">Most used (MB)</th><th data-sort="num" title="Finished main jobs that used more than they asked">Finished over asked</th>
+  </tr></thead>
+  <tbody>
+  {% for c in data.campaigns %}
+  {% set m = c.memory or {} %}{% set f = c.finished or {} %}
+  <tr>
+    <td><a href="/prodview/finished?campaign={{ c.campaign|urlencode }}&days=90">{{ c.campaign }}</a></td>
+    <td style="text-align:right">{{ c.requests|fmt }}</td>
+    <td style="text-align:right">{{ c.running_cores|fmt }}</td>
+    <td style="text-align:right">{{ c.idle_cores|fmt }}</td>
+    <td style="text-align:right">{{ f.get('requests', '')|fmt }}</td>
+    <td style="text-align:right">{{ f.median_hours_in_pool if f.get('median_hours_in_pool') is not none else '' }}</td>
+    <td style="text-align:right">{{ f.median_core_hours|fmt if f.get('median_core_hours') is not none else '' }}</td>
+    <td style="text-align:right">{% if m.get('running_measured') %}{{ m.running_used_pct_median_at_most if m.running_used_pct_median_at_most is not none else '>300' }}% / {{ m.running_used_pct_p95_at_most if m.running_used_pct_p95_at_most is not none else '>300' }}%{% endif %}</td>
+    <td style="text-align:right">{{ m.get('running_used_mb_max', '')|fmt }}</td>
+    <td style="text-align:right" class="{% if m.get('finished_used_over_asked') %}warn{% endif %}">{{ m.get('finished_used_over_asked', '')|fmt }}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% else %}<p class="section-note">Not available.</p>{% endif %}
+{% endblock %}

@@ -12,7 +12,7 @@ import time
 import pytest
 
 from gwmsmon import config as gw_config
-from gwmsmon.mcp import create_app
+from gwmsmon.mcp import NOTES_LEFT_OUT, create_app
 from gwmsmon.state import State
 from tests.test_mcp import _call, _job, _ok
 
@@ -182,3 +182,54 @@ def test_history_and_gwmsmon(env):
     assert set(out["data_as_of_by_part"]) >= {"production", "analysis",
                                               "global", "pool", "factory"}
     json.dumps(out)
+
+
+def test_max_chars_cuts_from_the_end(env):
+    client, _ = env
+    out = _ok(client, "request", name="Req", include="all", max_chars=3000)
+    assert len(json.dumps(out)) <= 3000
+    assert "history" in out["left_out"]["sections"]
+    # what matters most stays: the request, its reason, how jobs finish;
+    # the notes go before the facts, leaving a pointer
+    assert out["request"] == "Req" and "reason" in out
+    assert "completions" in out and "main_jobs" in out
+    assert out["notes"] == [NOTES_LEFT_OUT]
+    assert "left_out" not in _ok(client, "request", name="Req",
+                                 max_chars=1_000_000)
+
+
+def test_memory_by_campaign_and_release(env):
+    client, tmp = env
+    pv = tmp / "prodview"
+    hist = [0] * 31
+    hist[5] = 9
+    hist[11] = 1
+    (pv / "health.json").write_text(json.dumps({"updated": time.time(),
+        "requests": {"Req": {
+            "campaign": "Camp1", "cmssw": "CMSSW_14_0_1,CMSSW_14_0_2",
+            "memory": {"/Req/Proc": {"2000": {
+                "running": 10, "measured": 10, "used_mb_sum": 11000,
+                "used_mb_max": 2300, "hist": hist}},
+                "/Req/Proc/Merge": {"1000": {"running": 1, "measured": 1,
+                                             "used_mb_max": 2900,
+                                             "hist": [0] * 31}}}}}}))
+    out = _ok(client, "list", what="releases")
+    r = out["releases"][0]
+    assert r["release"] == "CMSSW_14_0_1"
+    assert r["running_used_pct_median_at_most"] == 60
+    assert r["running_used_pct_p95_at_most"] == 120
+    assert r["running_used_mb_max"] == 2300      # main jobs only
+    camps = _ok(client, "list", what="campaigns")["campaigns"]
+    assert all("memory" in c for c in camps)
+
+
+def test_site_pilot_inventory(env):
+    client, tmp = env
+    (tmp / "prodview" / "pilots.json").write_text(json.dumps({
+        "updated": time.time(), "totals": {"pilots": 3},
+        "sites": {"T2_A": {"pilots": 3, "cores": 24, "free_cores": 4}}}))
+    out = _ok(client, "site", name="T2_A")
+    assert out["pilot_inventory"]["cores"] == 24
+    assert _ok(client, "overview")["pilots_in_pool"] == {"pilots": 3}
+    rows = _ok(client, "list", what="sites", sort="pilot_cores")["sites"]
+    assert rows[0]["pilot_cores"] == 24

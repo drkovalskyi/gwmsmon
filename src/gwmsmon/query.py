@@ -71,7 +71,9 @@ JOB_PROJECTION = [
     "HoldReasonCode",
     "HoldReason",           # held jobs only (M7)
     "NumJobStarts",         # restarted jobs (M7)
-    "ResidentSetSize",      # the most memory used, KiB (M4)
+    "ResidentSetSize",      # the most memory used, KiB (M4), rounded up
+    "ResidentSetSize_RAW",  # the same, exact (the schedd rounds the other
+                            # up by up to 25%)
     "DAG_NodesTotal",
     "DAG_NodesDone",
     "DAG_NodesQueued",
@@ -111,6 +113,7 @@ HISTORY_PROJECTION = [
     "RequestCpus",
     "RemoteWallClockTime",
     "ResidentSetSize",
+    "ResidentSetSize_RAW",
     "DiskUsage",
     "RequestMemory",
     "RequestDisk",
@@ -282,7 +285,11 @@ def _worker_query_schedd(name, my_address, stype, projection):
     ad["Name"] = name
     schedd = htcondor.Schedd(ad)
     t0 = time.perf_counter()
-    raw = schedd.query(projection=projection)
+    try:
+        raw = schedd.query(projection=projection)
+    except Exception as exc:
+        raise QueryFailed(f"{type(exc).__name__}: {exc}",
+                          time.perf_counter() - t0) from None
     t1 = time.perf_counter()
     jobs = []
     for a in raw:
@@ -348,8 +355,8 @@ def query_schedds_parallel(schedd_info, projection=None, max_workers=8):
                 all_jobs.extend(jobs)
                 per_schedd.append((name, t_q, t_c, len(jobs)))
                 del jobs
-            except Exception:
-                load.LOG.add("jobs", name, 0, failed=True)
+            except Exception as exc:
+                load.LOG.add("jobs", name, _failed_seconds(exc), failed=True)
                 log.warning("failed to query schedd %s, skipping", name,
                             exc_info=True)
                 failed.append(name)
@@ -504,10 +511,27 @@ def _worker_query_completed(name, my_address, stype, projection, since):
     return jobs, name
 
 
+class QueryFailed(Exception):
+    """A query that failed after `seconds`: the load log counts the time
+    a failed query took, not 0 (picklable: it crosses processes)."""
+
+    def __init__(self, message, seconds):
+        super().__init__(message, seconds)
+        self.seconds = seconds
+
+
+def _failed_seconds(exc):
+    return getattr(exc, "seconds", 0)
+
+
 def _timed(fn, *args):
     """Run in subprocess: fn(*args), and how long it took (M13)."""
     t0 = time.perf_counter()
-    res = fn(*args)
+    try:
+        res = fn(*args)
+    except Exception as exc:
+        raise QueryFailed(f"{type(exc).__name__}: {exc}",
+                          time.perf_counter() - t0) from None
     return res, time.perf_counter() - t0
 
 
@@ -560,8 +584,9 @@ def query_history_parallel(schedd_info, watermarks, default_since=300,
                 load.LOG.add("completed", name, secs, len(jobs),
                              load.estimate_bytes(jobs))
                 completed_jobs.extend(jobs)
-            except Exception:
-                load.LOG.add("completed", name, 0, failed=True)
+            except Exception as exc:
+                load.LOG.add("completed", name, _failed_seconds(exc),
+                             failed=True)
                 log.warning("failed to query completed jobs on schedd %s, "
                             "skipping", name, exc_info=True)
                 failed_completed.append(name)
@@ -576,8 +601,8 @@ def query_history_parallel(schedd_info, watermarks, default_since=300,
                             "twice", watermark, name, HISTORY_MATCH_CAP)
             all_jobs.extend(jobs)
             new_watermarks[name] = _next_watermark(watermark, newest, now)
-        except Exception:
-            load.LOG.add("history", name, 0, failed=True)
+        except Exception as exc:
+            load.LOG.add("history", name, _failed_seconds(exc), failed=True)
             log.warning("failed to query history for schedd %s, skipping",
                         name, exc_info=True)
             failed.append(name)
@@ -830,6 +855,59 @@ def query_accounting_ads(negotiator_collectors):
     return all_ads
 
 
+# The negotiators' own reports of their last cycles (NEGOTIATOR_NUM_CYCLE_STATS
+# keeps 3 at least): when each ran, its matches, and the submitters it stopped
+# at their fair-share limit while they still had idle jobs that fit a slot
+# (matchmaker.cpp: rejected for the submitter limit, or MM_RESUME)
+NEGOTIATOR_CYCLES = 3
+_CYCLE_ATTRS = ("Time", "Duration", "Matches", "SubmittersShareLimit")
+
+
+def query_negotiator_cycles(negotiator_collectors):
+    """Each tier's negotiator's last cycles, newest first:
+    {tier: {"negotiator", "cycles": [{"time", "duration", "matches",
+    "share_limited": [submitter, ...]}]}}."""
+    hosts = [h.strip() for h in negotiator_collectors.split(",") if h.strip()]
+    projection = ["Name"] + ["LastNegotiationCycle%s%d" % (a, i)
+                             for a in _CYCLE_ATTRS
+                             for i in range(NEGOTIATOR_CYCLES)]
+    out = {}
+    for host in hosts:
+        t0 = time.perf_counter()
+        try:
+            ads = htcondor.Collector(host).query(
+                htcondor.AdTypes.Negotiator, projection=projection)
+            load.LOG.add("negotiator_cycles", host, time.perf_counter() - t0,
+                         len(ads))
+        except Exception:
+            load.LOG.add("negotiator_cycles", host, time.perf_counter() - t0,
+                         failed=True)
+            log.warning("failed to query negotiator ads from %s", host,
+                        exc_info=True)
+            continue
+        for ad in ads:
+            name = str(ad.get("Name", ""))
+            cycles = []
+            for i in range(NEGOTIATOR_CYCLES):
+                when = ad.get("LastNegotiationCycleTime%d" % i)
+                if not when:
+                    continue
+                limited = str(ad.get(
+                    "LastNegotiationCycleSubmittersShareLimit%d" % i, ""))
+                cycles.append({
+                    "time": int(when),
+                    "duration": int(ad.get(
+                        "LastNegotiationCycleDuration%d" % i, 0)),
+                    "matches": int(ad.get(
+                        "LastNegotiationCycleMatches%d" % i, 0)),
+                    "share_limited": sorted(
+                        x.strip() for x in limited.split(",") if x.strip()),
+                })
+            out[negotiator_tier(name)] = {"negotiator": name,
+                                          "cycles": cycles}
+    return out
+
+
 # --- 4c. Factory XML feeds ---
 
 def _parse_factory_urls(factory_urls_str):
@@ -976,7 +1054,10 @@ def fetch_factory_xml(factory_urls_str, timeout=30):
         log.info("factory %s: %d entries parsed", factory_name,
                  len(descript))
 
-    return {"sites": result, "errors": errors}
+    # the factories read: not every factory serving CMS (pages and the MCP
+    # name them)
+    return {"sites": result, "errors": errors,
+            "factories": [n for n, _ in urls]}
 
 
 def _int_or(val, default=0):

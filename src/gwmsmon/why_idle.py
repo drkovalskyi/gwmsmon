@@ -25,7 +25,8 @@ run (all of them once a day). Each run reads the other attributes the
 matching uses, of the slots at the sites the jobs ask for, and one job
 per configuration.
 
-Writes prodview/why_idle.json, which the MCP's workflow tool reads.
+Writes prodview/why_idle.json, which the MCP's request tool and the
+website's request pages read.
 """
 
 import argparse
@@ -69,12 +70,24 @@ NAME_BATCH = 100
 # WithinResourceLimits are not: a few dynamic slots differ.
 EXPR_ATTRS = ("START", "CMS_MATCH_MICROARCH")
 REF_ATTRS = EXPR_ATTRS + ("Requirements", "WithinResourceLimits")
-BASE_ATTRS = ("Name", "MyType", "Requirements", "SlotType", "State",
+# DynamicSlot is on dynamic slots only, so the example slot that sorts
+# START's references lacked it and it was never fetched: START's exact-core
+# clause was a no-op in HTCondor's evaluation (review 2026-12-06)
+BASE_ATTRS = ("Name", "MyType", "Requirements", "SlotType", "SlotTypeID",
+              "DynamicSlot", "State",
               "Activity", "Cpus",
               "Memory", "Disk", "GLIDEIN_CMSSite", "GLIDEIN_ToRetire",
               "GLIDEIN_ToDie", "MyCurrentTime", "SiteWMS_WN_Draining",
               "TotalSlotCpus", "TotalSlotMemory", "TotalSlotDisk")
 PILOT_TYPES = ("Partitionable", "Static")
+PILOT_ATTRS = ("Name", "GLIDEIN_CMSSite", "SlotType", "SlotTypeID", "State",
+               "Cpus", "Memory", "Disk", "TotalSlotCpus", "TotalSlotMemory",
+               "TotalSlotDisk", "GLIDEIN_ToDie", "MyCurrentTime",
+               "GLIDEIN_ToRetire", "SiteWMS_WN_Draining")
+IO_SLOT_TYPE = 3             # 1-core static slots for I/O jobs only
+DEFAULT_WALLTIME_MIN = 16 * 60
+PILOTS_OUTPUT = "pilots.json"
+MORE_SITES_LISTED = 10
 CHECKS = ("cores", "memory", "disk", "walltime", "retiring", "draining")
 _NAME_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 _SLOT_NAME_RE = re.compile(r"^[A-Za-z0-9._@:-]+$")   # safe in a constraint
@@ -111,8 +124,10 @@ def idle_configs(basedir, min_priority=MIN_PRIORITY):
                 continue
             if st.get("_priority", {}).get("_min", 0) >= SPECIAL_JOB_PRIO:
                 continue
+            # every entry of the configuration: its running jobs on a
+            # schedd where none of it is idle count too
             for c in st.get("_debug", {}).values():
-                if not c.get("MatchingIdle"):
+                if not c.get("MatchingIdle") and not c.get("Running"):
                     continue
                 sites = tuple(sorted(x for x in (c.get("DesiredSites") or "")
                                      .split(",") if x))
@@ -124,11 +139,13 @@ def idle_configs(basedir, min_priority=MIN_PRIORITY):
                     "memory_mb": c.get("Memory"),
                     "walltime_min": c.get("WallTime"), "sites": list(sites),
                     "schedds": {}, "idle_jobs": 0, "running_jobs": 0})
-                g["schedds"][c.get("Schedd")] = (
-                    g["schedds"].get(c.get("Schedd"), 0) + c["MatchingIdle"])
-                g["idle_jobs"] += c["MatchingIdle"]
+                if c.get("MatchingIdle"):
+                    g["schedds"][c.get("Schedd")] = (
+                        g["schedds"].get(c.get("Schedd"), 0)
+                        + c["MatchingIdle"])
+                g["idle_jobs"] += c.get("MatchingIdle", 0)
                 g["running_jobs"] += c.get("Running", 0)
-        out.extend(groups.values())
+        out.extend(g for g in groups.values() if g["idle_jobs"])
     out.sort(key=lambda g: -g["idle_jobs"])
     return out
 
@@ -139,8 +156,11 @@ def job_params(job):
         v = classad_to_python(job.eval(attr)) if attr in job else None
         return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) \
             else default
+    # a job without MaxWallTimeMins: the pilots' START assumes 16 hours
     return {"cores": num("RequestCpus", 1), "memory_mb": num("RequestMemory"),
-            "disk_kb": num("RequestDisk"), "walltime_min": num("MaxWallTimeMins"),
+            "disk_kb": num("RequestDisk"),
+            "walltime_min": num("MaxWallTimeMins", DEFAULT_WALLTIME_MIN),
+            "io_slots": num("RequestIOslots"),
             "sites": job_sites(job.get("DESIRED_Sites"))}
 
 
@@ -166,7 +186,8 @@ def slot_record(ad):
             "draining": v("SiteWMS_WN_Draining"),
             "total_cpus": v("TotalSlotCpus"),
             "total_memory": v("TotalSlotMemory"),
-            "total_disk": v("TotalSlotDisk"), "ad": ad}
+            "total_disk": v("TotalSlotDisk"), "type_id": v("SlotTypeID"),
+            "ad": ad}
 
 
 def _num(x):
@@ -226,17 +247,39 @@ def _size(slot):
                  (slot["total_cpus"], slot["total_memory"]))
 
 
-def analyse(p, slots_by_site, now, running_sites=(), match=None):
+def free_jobs(slot, p):
+    """How many jobs of parameters p a free slot holds: a partitionable
+    slot holds as many as its free cores, memory and disk allow."""
+    if slot["type"] != "Partitionable":
+        return 1
+    n = []
+    for have, need in ((slot["cpus"], p["cores"]),
+                       (slot["memory"], p["memory_mb"]),
+                       (slot["disk"], p["disk_kb"])):
+        if need:
+            n.append(int(have // need) if _num(have) else 0)
+    return max(1, min(n)) if n else 1
+
+
+def analyse(p, slots_by_site, now, running_sites=(), match=None,
+            pilot_match=None):
     """Slots that fit job parameters p, and what rules the others out.
 
     match(slot) is HTCondor's own verdict for the slots that pass the
     attribute checks: True, False, or None when it cannot be checked
-    (counted as fitting, and as unchecked).
+    (counted as fitting, and as unchecked). pilot_match(pilot) is its
+    verdict for a pilot as if empty (its whole cores, memory and disk):
+    pilots_could_fit counts the pilots both pass.
+
+    Free capacity is counted in jobs (a free 100-core pilot holds many);
+    busy slots of the job's shape (dynamic slots running jobs of the same
+    size) are counted apart, never as room. I/O slots take only jobs that
+    ask for one.
 
     A pilot is judged by its largest slot: CMS pilots carry small static
     slots beside their partitionable one (1 core, 3000 MB, for jobs that
     ask for I/O slots), which are not pilots of their own."""
-    at_sites = pilots = pilots_fit = 0
+    at_sites = pilots = pilots_fit = pilots_refused = 0
     ruled = dict.fromkeys(CHECKS, 0)
     pilot_ruled = dict.fromkeys(CHECKS, 0)
     fit_by_site = {}
@@ -244,6 +287,8 @@ def analyse(p, slots_by_site, now, running_sites=(), match=None):
     for site in p["sites"]:
         largest = {}
         for s in slots_by_site.get(site, ()):
+            if s.get("type_id") == IO_SLOT_TYPE and not p.get("io_slots"):
+                continue
             at_sites += 1
             if s["type"] in PILOT_TYPES:
                 k = _startd(s)
@@ -260,15 +305,25 @@ def analyse(p, slots_by_site, now, running_sites=(), match=None):
                 continue
             if verdict is None:
                 unchecked += 1
-            f = fit_by_site.setdefault(site, [0, 0])
+            # [fitting slots, free ones, jobs the free ones hold]
+            f = fit_by_site.setdefault(site, [0, 0, 0])
             f[0] += 1
-            f[1] += s["state"] == "Unclaimed"
+            if s["state"] == "Unclaimed":
+                f[1] += 1
+                f[2] += free_jobs(s, p)
         for s in largest.values():
+            if s.get("type_id") == IO_SLOT_TYPE and not p.get("io_slots"):
+                continue
             pilots += 1
             pf = pilot_failed_checks(s, p, now)
             for k in pf:
                 pilot_ruled[k] += 1
-            pilots_fit += not pf
+            if pf:
+                continue
+            if pilot_match is not None and pilot_match(s) is False:
+                pilots_refused += 1
+                continue
+            pilots_fit += 1
     no_slots = [s for s in p["sites"] if not slots_by_site.get(s)]
     out = {
         "slots_at_sites": at_sites,
@@ -276,9 +331,12 @@ def analyse(p, slots_by_site, now, running_sites=(), match=None):
         "pilots_at_sites": pilots,
         "pilots_ruled_out": pilot_ruled,
         "pilots_could_fit": pilots_fit,
+        "pilots_refused_by_matching": pilots_refused,
         "rejected_by_matching": refused,
         "slots_fit": sum(f[0] for f in fit_by_site.values()),
         "slots_fit_free": sum(f[1] for f in fit_by_site.values()),
+        "slots_fit_busy": sum(f[0] - f[1] for f in fit_by_site.values()),
+        "free_jobs": sum(f[2] for f in fit_by_site.values()),
         "fit_by_site": dict(sorted(fit_by_site.items(),
                                    key=lambda kv: -kv[1][0])),
         "sites_without_slots": [s for s in no_slots
@@ -290,7 +348,7 @@ def analyse(p, slots_by_site, now, running_sites=(), match=None):
     return out
 
 
-def what_ifs(p, slots_by_site, now, peak_mb=None):
+def what_ifs(p, slots_by_site, now, peak_mb=None, pilots_by_site=None):
     """The slots and pilots that would fit with less memory, fewer cores
     or a shorter wall time (spec M11), by the attribute checks alone,
     against the same checks for the job as it is: HTCondor's matching
@@ -298,14 +356,15 @@ def what_ifs(p, slots_by_site, now, peak_mb=None):
     def counts(q):
         r = analyse(q, slots_by_site, now)
         return {k: r[k] for k in ("slots_fit", "slots_fit_free",
-                                  "pilots_could_fit")}
+                                  "free_jobs", "pilots_could_fit")}
     now_counts = counts(p)
     out = {"attribute_checks_now": now_counts, "variants": []}
 
     def add(change, **params):
         c = counts(dict(p, **params))
         c.update({"change": change, "params": params})
-        for k in ("slots_fit", "slots_fit_free", "pilots_could_fit"):
+        for k in ("slots_fit", "slots_fit_free", "free_jobs",
+                  "pilots_could_fit"):
             c["more_" + k] = c[k] - now_counts[k]
         out["variants"].append(c)
     mem, cores = p["memory_mb"] or 0, p["cores"] or 1
@@ -321,7 +380,85 @@ def what_ifs(p, slots_by_site, now, peak_mb=None):
             memory_mb=mem * c // cores)
     if (p["walltime_min"] or 0) >= 120:
         add("half the wall time", walltime_min=p["walltime_min"] // 2)
+    if pilots_by_site is not None:
+        out["more_sites"] = more_sites(p, pilots_by_site, now)
     return out
+
+
+def largest_pilots(slots):
+    """{site: [each pilot's largest slot]}: a pilot is one startd; its
+    small I/O slots are not pilots of their own (G5, 2026-12-05)."""
+    by_site = {}
+    for s in slots:
+        if s["type"] not in PILOT_TYPES:
+            continue
+        site = by_site.setdefault(s["site"], {})
+        k = _startd(s)
+        if k not in site or _size(s) > _size(site[k]):
+            site[k] = s
+    return {site: list(p.values()) for site, p in by_site.items()}
+
+
+def pilot_inventory(slots, pilots_by_site, now):
+    """Each site's pilots: how many, their cores and memory in all, the
+    cores free now, I/O slots apart."""
+    sites = {}
+    for site, pilots in pilots_by_site.items():
+        cores = [p["total_cpus"] for p in pilots if _num(p["total_cpus"])]
+        sizes = {}
+        for c in cores:
+            sizes[str(int(c))] = sizes.get(str(int(c)), 0) + 1
+        sites[site or "unknown"] = {
+            "pilots": len(pilots), "cores": int(sum(cores)),
+            # Memory is MiB: GiB, not thousands
+            "memory_gb": int(sum(p["total_memory"] for p in pilots
+                                 if _num(p["total_memory"])) // 1024),
+            "pilots_by_cores": dict(sorted(sizes.items(),
+                                           key=lambda kv: -kv[1])[:8]),
+            "static_pilots": sum(p["type"] == "Static" for p in pilots),
+            "retiring": sum(1 for p in pilots if _num(p["retire"])
+                            and now >= p["retire"]),
+            "io_slots": 0, "free_cores": 0}
+    for s in slots:
+        if s["type"] == "Dynamic" or s["site"] not in pilots_by_site:
+            continue
+        row = sites[s["site"] or "unknown"]
+        if s.get("type_id") == IO_SLOT_TYPE:
+            row["io_slots"] += 1
+        elif s["state"] == "Unclaimed" and _num(s["cpus"]):
+            row["free_cores"] += int(s["cpus"])
+    totals = {k: sum(r[k] for r in sites.values()) for k in (
+        "pilots", "cores", "memory_gb", "static_pilots", "retiring",
+        "io_slots", "free_cores")}
+    totals["sites"] = len(sites)
+    return {"updated": now, "totals": totals,
+            "sites": dict(sorted(sites.items(),
+                                 key=lambda kv: -kv[1]["cores"]))}
+
+
+def more_sites(p, pilots_by_site, now):
+    """The pilots at sites not in the job's list that could take it, and
+    those with the room free now (spec M11): what more sites would
+    open, by the attribute checks."""
+    by_site = {}
+    for site, pilots in pilots_by_site.items():
+        if site in p["sites"]:
+            continue
+        fit = free = 0
+        for pl in pilots:
+            if pilot_failed_checks(pl, p, now):
+                continue
+            fit += 1
+            free += (pl["state"] == "Unclaimed" and not failed_checks(
+                pl, p, now))
+        if fit:
+            by_site[site] = [fit, free]
+    top = sorted(by_site.items(), key=lambda kv: -kv[1][0])
+    return {"pilots_could_fit": sum(v[0] for v in by_site.values()),
+            "with_room_free_now": sum(v[1] for v in by_site.values()),
+            "sites": len(by_site),
+            "by_site": {s: {"pilots": v[0], "free_now": v[1]}
+                        for s, v in top[:MORE_SITES_LISTED]}}
 
 
 def _peaks(basedir):
@@ -386,15 +523,34 @@ class Pool:
             self.cache.setdefault(k, [] if k == "exprs" else {})
         self._parsed = {}
 
-    def _query(self, constraint, projection):
+    def _query(self, constraint, projection, kind="why_idle_slots"):
         for host in self.collectors:
             t0 = time.time()
             ads = self.htcondor.Collector(host).query(
                 self.htcondor.AdTypes.Startd, constraint=constraint,
                 projection=list(projection))
-            load.LOG.add("why_idle_slots", host, time.time() - t0, len(ads),
+            load.LOG.add(kind, host, time.time() - t0, len(ads),
                          load.estimate_ad_bytes(ads, projection))
             yield from ads
+
+    def pilots(self, exclude_sites):
+        """The pilots (partitionable and static slots, no dynamic ones)
+        at the sites not read already: for the inventory and the
+        more-sites what-if. A dozen attributes, no expressions."""
+        where = 'SlotType =!= "Dynamic"'
+        ex = sorted(s for s in exclude_sites
+                    if s and re.match(r"^[A-Za-z0-9_-]+$", s))
+        if ex:
+            where += f' && !stringListMember(GLIDEIN_CMSSite, "{",".join(ex)}")'
+        out, seen = [], set()
+        for ad in self._query(where, PILOT_ATTRS, kind="why_idle_pilots"):
+            rec = slot_record(ad)
+            rec["ad"] = None
+            if rec["name"] in seen:
+                continue
+            seen.add(rec["name"])
+            out.append(rec)
+        return out
 
     @staticmethod
     def _batches(sites):
@@ -540,6 +696,24 @@ class Pool:
                     ad[k] = self._parsed[i]
             slot["exprs"] = True
         return bool(ad.symmetricMatch(job))
+
+    def match_empty(self, pilot, job):
+        """HTCondor's verdict for a pilot as if nothing ran on it: its
+        partitionable slot with its whole cores, memory and disk."""
+        ad = pilot["ad"]
+        if ad is None or pilot["type"] != "Partitionable":
+            return self.match(pilot, job)
+        saved = {k: ad.get(k) for k in ("Cpus", "Memory", "Disk")}
+        for k, total in (("Cpus", "total_cpus"), ("Memory", "total_memory"),
+                         ("Disk", "total_disk")):
+            if _num(pilot[total]):
+                ad[k] = pilot[total]
+        try:
+            return self.match(pilot, job)
+        finally:
+            for k, v in saved.items():
+                if v is not None:
+                    ad[k] = v
 
     def save(self):
         """Write the cache, without expressions no slot uses any more."""
@@ -746,13 +920,26 @@ def run(cfg, cache_file=CACHE_FILE):
                          job.externalRefs(job.lookup("Requirements"))}
 
     def keep(slot):
-        return any(slot["site"] in p["sites"] and not failed_checks(slot, p, now)
+        # a slot HTCondor may match now, or a pilot that could take a job
+        # once empty (its START is matched as if empty)
+        return any(slot["site"] in p["sites"]
+                   and (not failed_checks(slot, p, now)
+                        or (slot["type"] in PILOT_TYPES
+                            and not pilot_failed_checks(slot, p, now)))
                    for p in params)
 
     slots = pool.slots(sites, job_refs, keep)
     if sites and not slots:
         raise RuntimeError("no slot ads from " + ", ".join(collectors))
     pool.repair(slots)
+    # the pilots everywhere else: inventory and more-sites what-if
+    extra = pool.pilots(sites)
+    pilots_by_site = largest_pilots(slots + extra)
+    try:
+        _atomic_json(os.path.join(basedir, PILOTS_OUTPUT),
+                     pilot_inventory(slots + extra, pilots_by_site, now))
+    except OSError:
+        log.error("pilot inventory not written", exc_info=True)
     t_slots = time.time()
     by_site = {}
     for s in slots:
@@ -778,8 +965,10 @@ def run(cfg, cache_file=CACHE_FILE):
                tuple(str(job.get(a)) for a in start_job_attrs),
                tuple(str(job.get(a)) for a in own))
         if key not in done:
-            done[key] = analyse(p, by_site, now, running_sites,
-                                match=lambda s, job=job: pool.match(s, job))
+            done[key] = analyse(
+                p, by_site, now, running_sites,
+                match=lambda s, job=job: pool.match(s, job),
+                pilot_match=lambda s, job=job: pool.match_empty(s, job))
         prefix = "/" + g["request"] + "/"
         item = {
             "subtask": (g["subtask"][len(prefix):]
@@ -787,6 +976,11 @@ def run(cfg, cache_file=CACHE_FILE):
             "cores": p["cores"], "memory_mb": p["memory_mb"],
             "disk_kb": p["disk_kb"], "walltime_min": p["walltime_min"],
             "sites": p["sites"], "schedds": sorted(g["schedds"]),
+            # where its idle jobs are: a schedd at its limit holds back
+            # its share of them
+            "idle_by_schedd": g["schedds"],
+            "accounting_group": classad_to_python(
+                job.get("AccountingGroup")) or None,
             "idle_jobs": g["idle_jobs"], "running_jobs": g["running_jobs"],
             "job": g["job"],
         }
@@ -795,7 +989,8 @@ def run(cfg, cache_file=CACHE_FILE):
         peak = peaks.get((g["subtask"], int(p["memory_mb"] or 0)))
         wkey = (key[0], peak)
         if wkey not in what_done:
-            what_done[wkey] = what_ifs(p, by_site, now, peak)
+            what_done[wkey] = what_ifs(p, by_site, now, peak,
+                                       pilots_by_site)
         item["what_if"] = what_done[wkey]
         r = requests.setdefault(g["request"], {"priority": g["priority"],
                                                "configurations": []})
@@ -806,6 +1001,8 @@ def run(cfg, cache_file=CACHE_FILE):
         "min_priority": MIN_PRIORITY,
         "collectors": collectors,
         "slots_read": len(slots),
+        # slot ads: each pilot's partitionable slot and its I/O slot
+        "slot_ads_read_elsewhere": len(extra),
         "configurations": sum(len(r["configurations"])
                               for r in requests.values()),
         "configurations_not_read": max(0, len(configs) - MAX_CONFIGS),

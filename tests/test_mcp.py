@@ -353,17 +353,17 @@ def test_workflow_why_idle(env):
         "this_request_production": 0, "lower_priority_production": 40,
         "special_jobs_production": 2, "analysis": 0, "tier0": 0}
 
-    # the reason: fitting slots full (no free ones), and who holds them
-    assert out["reason"]["code"] == "fitting_slots_full"
-    assert out["reason"]["title"] == "Fitting slots full"
-    assert out["reason"]["summary"] == "0 of 60 fitting slots free"
+    # the reason: fitting slots busy (no free capacity), and who holds them
+    assert out["reason"]["code"] == "fitting_slots_busy"
+    assert out["reason"]["title"] == "Fitting slots busy"
+    assert out["reason"]["summary"] == "60 slots of its shape are busy, none free"
     # one point per detail, the first who holds them
     assert out["reason"]["details"] == [
-        "Running at the sites with fitting slots: lower priority 69%, "
-        "higher priority 28%, special jobs 3%"]
+        "Running at the sites with fitting slots (whole sites): lower "
+        "priority 69%, higher priority 28%, special jobs 3%"]
     assert c["reason"] == out["reason"]
-    # the comparison that decided it, with the numbers, to check
-    assert out["reason"]["rule"] == "slots_fit_free 0 < max(20, 10% of idle_jobs 10)"
+    # the comparison that decided it, to check
+    assert out["reason"]["rule"] == "free_jobs == 0"
 
     # a request the job did not cover
     out = _ok(client, "request", include="all", name="High2")
@@ -374,13 +374,14 @@ def test_workflow_why_idle(env):
     # waiting carries the same reason, and idle cores by reason
     w = _ok(client, "list", what="requests", state="waiting")
     reasons = {r["request"]: r["reason"]["code"] for r in w["requests"]}
-    assert reasons == {"HighReq": "fitting_slots_full",
+    assert reasons == {"HighReq": "fitting_slots_busy",
                        "High2": "not_analysed"}
     assert w["by_reason"] == {
-        "fitting_slots_full": {"requests": 1, "idle_cores": 80},
+        "fitting_slots_busy": {"requests": 1, "idle_cores": 80},
         "not_analysed": {"requests": 1, "idle_cores": 8}}
     high = [r for r in w["requests"] if r["request"] == "HighReq"][0]
-    assert high["why_idle"]["slots_fit"] == 60
+    assert high["why_idle"]["slots_fit_busy"] == 60
+    assert high["why_idle"]["free_jobs"] == 0
     # with the facts the reason read: an agent can judge for itself
     for k in ("cores_running_at_fitting_sites", "pilots_ruled_out",
               "schedds_state", "pilots_at_its_sites", "sites_without_slots"):
@@ -394,8 +395,10 @@ def test_reason_rules():
     from gwmsmon.mcp import _reason
     base = {"pilots_at_sites": 200, "pilots_could_fit": 150,
             "rules_out_most": {"requirement": "memory", "pilots": 50},
-            "slots_fit": 60, "slots_fit_free": 0, "idle_jobs": 1000,
-            "sites_not_visible": [], "schedds_state": {},
+            "slots_at_sites": 1000, "slots_fit": 60, "slots_fit_free": 0,
+            "slots_fit_busy": 60, "free_jobs": 0, "idle_jobs": 1000,
+            "cores": 4, "sites_not_visible": [], "schedds_state": {},
+            "idle_by_schedd": {"s1": 900, "s2": 100},
             "pilots_at_its_sites": {"running": 1000, "queued": 0, "held": 0},
             "cores_running_at_fitting_sites": {"analysis": 30,
                                                "this_request_production": 70}}
@@ -405,28 +408,50 @@ def test_reason_rules():
         return r["code"], r["details"]
 
     assert code(idle_hours=0.5)[0] == "just_submitted"
+    assert code(starting={"cores_then": 100, "cores_now": 900,
+                          "minutes": 45})[0] == "starting"
     assert code(pilots_at_sites=0)[0] == "no_slots_at_sites"
+    assert code(pilots_at_sites=0, sites_not_visible=["T3_CH_Volunteer"])[
+        0] == "sites_not_visible"
     assert code(pilots_could_fit=0)[0] == "no_pilot_fits"
-    assert code() == ("fitting_slots_full",
-                      ["Running at the sites with fitting slots: this "
-                       "request 70%, analysis 30%"])
-    # free fitting slots, and a schedd at its running-job limit
+    assert code() == ("fitting_slots_busy",
+                      ["Running at the sites with fitting slots (whole "
+                       "sites): this request 70%, analysis 30%"])
+    # a schedd at its running-job limit holding most of its idle jobs:
+    # checked before free capacity, weighted by where the jobs are
     st = {"s1": {"running_jobs": 99, "max_jobs_running": 100,
                  "duty_cycle": 0.2, "waiting_to_send_input": 0}}
-    assert code(slots_fit_free=150, schedds_state=st)[0] == "free_slots_schedd"
-    st["s1"]["running_jobs"] = 10
-    assert code(slots_fit_free=150, schedds_state=st)[0] == \
-        "free_slots_not_matched"
-    # free slots for under 10% of its idle jobs, or under 20: churn
-    assert code(slots_fit_free=99)[0] == "fitting_slots_full"
-    assert code(slots_fit_free=19, idle_jobs=10)[0] == "fitting_slots_full"
+    assert code(schedds_state=st)[0] == "schedd_holds_jobs"
+    st2 = {"s2": dict(st["s1"])}
+    assert code(schedds_state=st2, free_jobs=500)[0] != "schedd_holds_jobs"
+    # free capacity: others at the same or higher priority compete
+    assert code(free_jobs=500, competing_idle_jobs=600)[0] == \
+        "competing_for_free_capacity"
+    # few compete, and it was free in the previous run too: not matched
+    assert code(free_jobs=500, competing_idle_jobs=10,
+                free_jobs_previous_run=400)[0] == "free_capacity_not_used"
+    # freed since the previous run: turnover, not "not matched"
+    c, q = code(free_jobs=500, competing_idle_jobs=10)
+    assert c == "fitting_slots_busy" and q[1].startswith(
+        "Free capacity for 500 of its jobs now")
+    # the negotiators stopped its group at the tiers of the free capacity
+    fs = {"group": "production.cmsdataops", "stopped_at": ["T1"],
+          "share_of_free": 0.8}
+    assert code(free_jobs=500, fair_share=fs)[0] == "fair_share_limited"
     # details: restricted, pilots queued at its sites
     _, q = code(pilots_could_fit=90, pilots_at_sites=200,
+                pilots_refused_by_matching=20,
                 pilots_at_its_sites={"running": 1000, "queued": 300,
                                      "held": 0})
     assert q[1] == ("Restricted: 45% of the pilots at its sites could take "
-                    "it (memory rules out 50)")
-    assert q[2] == "Pilots queued at its sites: 300 waiting, 1,000 running"
+                    "it (memory rules out 50; HTCondor's matching refuses "
+                    "20)")
+    assert q[2] == ("Pilots queued at its sites by the factories gwmsmon "
+                    "reads: 300 waiting, 1,000 running")
+    # holes of its size rare: pilots fit, slots of its size do not
+    _, q = code(pilots_ruled_out={"cores": 2}, ruled_out_at_sites={
+        "cores": 950})
+    assert q[0].startswith("Holes of 4 cores are rare")
 
 
 def test_reason_free_slots_schedd(env):
@@ -452,9 +477,9 @@ def test_reason_free_slots_schedd(env):
                 "fit_by_site": {"T2_A": [60, 40]},  # for 40 of 10 idle jobs
                 "sites_without_slots": [], "sites_not_visible": []}]}}}))
     out = _ok(client, "request", include="all", name="HighReq")
-    assert out["reason"]["code"] == "free_slots_schedd"
+    assert out["reason"]["code"] == "schedd_holds_jobs"
     assert out["reason"]["details"][0] == \
-        "vocms0100.cern.ch at its running-job limit (49,900 of 50,000)"
+        "vocms0100.cern.ch: at its running-job limit (49,900 of 50,000)"
 
 
 # --- Audit fixes (2026-12-05) ---
@@ -495,7 +520,7 @@ def test_idle_since_unknown_is_not_just_submitted(env):
     (prodview / "timeseries" / "request_HighReq.json").unlink()   # no series
     out = _ok(client, "request", include="all", name="HighReq")
     assert out["idle_since"] is None
-    assert out["reason"]["code"] == "fitting_slots_full"
+    assert out["reason"]["code"] == "fitting_slots_busy"
 
 
 def test_waiting_warns_of_stale_why_idle(env):
@@ -530,13 +555,13 @@ def test_reason_when_no_slot_fits_now():
 
 def test_reason_names_schedds_of_unknown_state():
     from gwmsmon.mcp import _reason
-    c = _config(slots_fit_free=50, schedds=["s1", "s2"], schedds_state={
-        "s1": {"running_jobs": 1, "max_jobs_running": 100, "duty_cycle": 0.1,
-               "waiting_to_send_input": 0}})
+    c = _config(slots_fit_free=50, free_jobs=50, free_jobs_previous_run=40,
+                schedds=["s1", "s2"], schedds_state={
+                    "s1": {"running_jobs": 1, "max_jobs_running": 100,
+                           "duty_cycle": 0.1, "waiting_to_send_input": 0}})
     r = _reason(c, 5)
-    assert r["code"] == "free_slots_not_matched"
-    assert r["details"][0] == "State unknown for schedds s2"
-    assert "unknown: s2" in r["rule"]
+    assert r["code"] == "free_capacity_not_used"
+    assert "State unknown for schedds s2" in r["details"]
 
 
 def test_missing_fields_do_not_fail_the_call(env):
@@ -547,7 +572,7 @@ def test_missing_fields_do_not_fail_the_call(env):
                 ruled_out_at_sites=None, pilots_ruled_out=None,
                 sites=None)]}})
     out = _ok(client, "request", include="all", name="HighReq")
-    assert out["reason"]["code"] in ("no_slot_fits_now", "fitting_slots_full")
+    assert out["reason"]["code"] in ("no_slot_fits_now", "fitting_slots_busy")
     assert _ok(client, "list", what="requests", state="waiting")["requests"]
 
 
@@ -588,3 +613,79 @@ def test_protocol_hardening(env):
     assert r.get_json()["error"]["code"] == -32602
     r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 5})
     assert r.get_json()["error"]["code"] == -32600
+
+
+def test_competing_for_free_capacity(env):
+    """TOP-RunIISummer20UL17wmLHEGEN-00841 at 85000 (2026-12-06) was told
+    806 free slots go to 36,000 BTV jobs first, though BTV left them free
+    too and HTCondor orders by priority only within one submitter on one
+    schedd. Now: idle jobs of others at the same or a higher priority
+    whose own matching finds free slots at the same sites compete."""
+    from gwmsmon.mcp import _competing
+    client, prodview, now = env
+    _idle_for(prodview, "HighReq", now, 5, 80)
+    mine = _config(slots_fit=100, slots_fit_free=40, slots_fit_busy=60,
+                   free_jobs=40, idle_jobs=100,
+                   fit_by_site={"T2_A": [100, 40, 40]})
+    same = _config(cores=4, idle_jobs=50,
+                   fit_by_site={"T2_A": [80, 30, 60]})     # free at T2_A
+    full = _config(cores=16, idle_jobs=900,
+                   fit_by_site={"T2_A": [5, 0, 0]})        # none free
+    elsewhere = _config(idle_jobs=700, fit_by_site={"T2_Z": [9, 9, 9]})
+    lower = _config(idle_jobs=300, fit_by_site={"T2_A": [9, 9, 9]})
+    _why(prodview, now, {"HighReq": {"priority": 110000,
+                                     "configurations": [mine]},
+                         "High2": {"priority": 130000,
+                                   "configurations": [same, full,
+                                                      elsewhere]},
+                         "Equal": {"priority": 110000,
+                                   "configurations": [_config(
+                                       idle_jobs=5,
+                                       fit_by_site={"T2_A": [1, 1, 1]})]},
+                         "Low": {"priority": 90000,
+                                 "configurations": [lower]}})
+    data = json.load(open(prodview / "why_idle.json"))
+    assert _competing(data, "HighReq", 110000, {"T2_A"}) == (
+        55, [{"request": "High2", "priority": 130000, "idle_jobs": 50},
+             {"request": "Equal", "priority": 110000, "idle_jobs": 5}])
+    out = _ok(client, "request", include="all", name="HighReq")
+    r = out["reason"]
+    assert r["code"] == "competing_for_free_capacity"
+    assert r["rule"] == "competing_idle_jobs 55 >= free_jobs 40"
+    assert r["details"][0].startswith("Competing: High2 (130,000")
+    c = out["why_idle"]["configurations"][0]
+    assert c["competing_idle_jobs"] == 55
+    # fewer compete than the free capacity, free in the previous run too
+    same["idle_jobs"] = 10
+    _why(prodview, now, {"HighReq": {"priority": 110000,
+                                     "configurations": [mine]},
+                         "High2": {"priority": 130000,
+                                   "configurations": [same]}})
+    hist = prodview / "why_idle_history" / "HighReq.jsonl"
+    hist.parent.mkdir(exist_ok=True)
+    hist.write_text("\n".join(json.dumps({"t": now - 1800 * k,
+                                          "configurations": [mine]})
+                              for k in (1, 0)) + "\n")
+    r = _ok(client, "request", include="all", name="HighReq")["reason"]
+    assert r["code"] == "free_capacity_not_used"
+    assert "free_jobs_previous_run 40 > 0" in r["rule"]
+
+
+def test_bottleneck_summary_counts_each_configuration(env):
+    """A request's idle cores under each configuration's own reason, not
+    all under its largest's (review 2026-12-06)."""
+    client, prodview, now = env
+    _idle_for(prodview, "HighReq", now, 5, 80)
+    hidden = _config(idle_jobs=6, pilots_at_sites=0, slots_fit=0,
+                     sites=["T3_US_NERSC"], sites_not_visible=["T3_US_NERSC"],
+                     fit_by_site={})
+    busy = _config(idle_jobs=4)
+    _why(prodview, now, {"HighReq": {"priority": 110000,
+                                     "configurations": [hidden, busy]}})
+    w = _ok(client, "list", what="requests", state="waiting")
+    assert w["by_reason"]["sites_not_visible"] == {"requests": 1,
+                                                   "idle_cores": 48}
+    assert w["by_reason"]["fitting_slots_busy"] == {"requests": 1,
+                                                    "idle_cores": 32}
+    high = [r for r in w["requests"] if r["request"] == "HighReq"][0]
+    assert high["reason"]["code"] == "sites_not_visible"     # the largest

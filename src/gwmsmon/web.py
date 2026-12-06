@@ -143,6 +143,144 @@ def _format_number(n):
     return "{:,}".format(n)
 
 
+# The group page (globalview)
+GROUP_TIERS = ["CERN", "T1", "US_T2", "nonUS_T2_T3"]
+def _and(names):
+    names = list(names)
+    if len(names) < 2:
+        return "".join(names)
+    return ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def _wants_more(group):
+    return group.get("Requested", 0) > group.get("EffectiveQuota", 0)
+
+
+def _share_reason(tier_groups, name):
+    """Why a group's fair share at a tier is what it is: the groups that
+    ask for no more than their quotas leave the rest to those that want
+    more, which share it by quota."""
+    if name not in tier_groups:
+        return ""
+    if not _wants_more(tier_groups[name]):
+        return ("{} asks for no more than its quota here, so fair share "
+                "does not hold it back.".format(name))
+
+    def quota(k):
+        return tier_groups[k].get("ConfigQuota", 0)
+    more = sorted((k for k, g in tier_groups.items()
+                   if _wants_more(g) and quota(k) > 0), key=lambda k: -quota(k))
+    less = sorted(k for k, g in tier_groups.items()
+                  if not _wants_more(g) and quota(k) > 0)
+    total = sum(quota(k) for k in more)
+    if not total:
+        return ""
+    ask = "{} {} for no more than {} quota{}".format(
+        _and(less), "asks" if len(less) == 1 else "ask",
+        "its" if len(less) == 1 else "their", "" if len(less) == 1 else "s")
+    if len(more) == 1:
+        return "{}, so {} may use the rest.".format(ask, name) if less else ""
+    if len(more) <= 4:
+        split = " by their quotas, " + " to ".join(
+            "{:.0f}".format(quota(k) / total * 100) for k in more)
+    else:
+        split = " by their quotas, {:.1f}% to {}".format(
+            quota(name) / total * 100, name)
+    if less:
+        return "{}, so {} share the rest{}.".format(ask, _and(more), split)
+    return "Every group here wants more than its quota, so they share the tier{}.".format(
+        split)
+
+
+# An accounting user's status at a tier, from its idle jobs and the tier's
+# negotiator's last cycle
+TIER_STATUS = {
+    "fair_share": "Stopped by fair share",
+    "no_match": "Allowed, no free slot matched",
+    "none": "No idle jobs for {tier}",
+    "unknown": "No report from the {tier} negotiator",
+}
+
+
+def _share_limited(cycles):
+    """{tier: [labels stopped at their fair-share limit, per cycle, newest
+    first]}: the negotiators name submitters label@domain."""
+    return {tier: [{x.split("@", 1)[0] for x in c.get("share_limited", ())}
+                   for c in v.get("cycles", ())]
+            for tier, v in cycles.items()}
+
+
+def _group_allocation(name, acct_users):
+    """{tier: the cores the tier's negotiator allowed the group in the last
+    round it negotiated}: any of its users' limit / share (one value for
+    all of them, matchmaker.cpp: SubmitterLimit = share x the group's
+    cores for the round); None when none of its users has a share."""
+    out = {}
+    for tier in GROUP_TIERS:
+        seen = {}
+        for u in acct_users.get(tier, []):
+            share, limit = u.get("SubmitterShare"), u.get("SubmitterLimit")
+            if u.get("group") == name and share and limit is not None:
+                v = int(round(limit / share))
+                seen[v] = seen.get(v, 0) + 1
+        out[tier] = max(seen, key=seen.get) if seen else None
+    return out
+
+
+def _group_accounting_users(name, acct_users, acct_jobs, limited):
+    """The group's accounting users (the jobs' AccountingGroup, group.user):
+    the negotiators' figures per tier, and, from the jobs, the cores
+    pending, the tiers its idle jobs may run at and the cores running
+    outside the tiers. At each tier its status: stopped by fair share (the
+    tier's negotiator named it in its last cycle), allowed but no free slot
+    matched (idle jobs that may run there, not named), or no idle jobs
+    for the tier."""
+    prefix = name + "."
+    people = {}
+
+    def person(label):
+        return people.setdefault(label, {
+            "label": label,
+            "user": label[len(prefix):] if label.startswith(prefix) else label,
+            "tiers": {}, "pending": 0, "idle_tiers": {}, "outside": {},
+            "running": 0, "idle": 0, "held": 0})
+    for tier in GROUP_TIERS:
+        for u in acct_users.get(tier, []):
+            if u.get("group") != name:
+                continue
+            person(u.get("name", "").split("@", 1)[0])["tiers"][tier] = {
+                "used": int(u.get("WeightedResourcesUsed", 0)),
+                "priority": u.get("Priority"),
+            }
+    for label, j in acct_jobs.items():
+        if label.split(".")[0] != name:
+            continue
+        p = person(label)
+        p["pending"] = j.get("CpusPending", 0)
+        p["idle_tiers"] = j.get("idle_by_tier", {})
+        p["outside"] = j.get("outside", {})
+        p["running"] = j.get("Running", 0)
+        p["idle"] = j.get("MatchingIdle", 0)
+        p["held"] = j.get("Held", 0)
+    for p in people.values():
+        p["outside_used"] = sum(p["outside"].values())
+        p["used"] = (sum(r["used"] for r in p["tiers"].values())
+                     + p["outside_used"])
+        p["status"], p["stopped"] = {}, {}
+        for tier in GROUP_TIERS:
+            cycles = limited.get(tier, [])
+            p["stopped"][tier] = sum(p["label"] in c for c in cycles)
+            if not p["idle_tiers"].get(tier):
+                p["status"][tier] = "none"
+            elif not cycles:
+                p["status"][tier] = "unknown"
+            elif p["label"] in cycles[0]:
+                p["status"][tier] = "fair_share"
+            else:
+                p["status"][tier] = "no_match"
+    return sorted(people.values(), key=lambda p: (-p["used"], p["user"]))
+
+
 def _annotate_exit_codes(exit_codes):
     """Add descriptions to exit code dicts.
 
@@ -179,6 +317,9 @@ def create_app(config_path="/etc/gwmsmon.conf"):
     app.config["gwmsmon_cfg"] = cfg
 
     app.jinja_env.filters["fmt"] = _format_number
+    app.jinja_env.filters["utc"] = lambda t: time.strftime(
+        "%Y-%m-%d %H:%M UTC" if time.time() - t > 86400 else "%H:%M UTC",
+        time.gmtime(t))
     app.jinja_env.globals["views"] = VIEWS
     app.jinja_env.globals["reason_titles"] = tools.REASON_TITLES
 
@@ -281,7 +422,7 @@ def create_app(config_path="/etc/gwmsmon.conf"):
             abort(404)
 
         if view == "poolview":
-            return _poolview_overview(cfg)
+            return _poolview_overview(cfg, _tool(tools.gwmsmon_load))
         if view == "factoryview":
             return _factoryview_overview(cfg)
 
@@ -381,6 +522,13 @@ def create_app(config_path="/etc/gwmsmon.conf"):
         priorities = summary.get("priorities", {}) if view == "prodview" else {}
         idle_hp = _idle_high_priority(request.args.get(
             "wprio", default=85000, type=int)) if view == "prodview" else None
+        # what needs attention, free cores, pilots (spec section 6)
+        attention = free = None
+        if view == "prodview":
+            attention = _tool(tools.signals)
+            free = _tool(tools.free_cores)
+        pilot_inv = (_load_json(cfg.get("prodview", "basedir"), "pilots.json")
+                     if view in ("prodview", "globalview") else {})
 
         fairshare = {}
         fairshare_totals = {"Running": 0, "CpusInUse": 0}
@@ -418,6 +566,9 @@ def create_app(config_path="/etc/gwmsmon.conf"):
             schedds=summary.get("schedds", {}),
             priorities=priorities,
             idle_hp=idle_hp,
+            attention=attention,
+            free=free,
+            pilot_inv=pilot_inv,
             hpidle_details=request.cookies.get("hpidle_details") != "0",
             fairshare=fairshare,
             fairshare_totals=fairshare_totals,
@@ -459,40 +610,41 @@ def create_app(config_path="/etc/gwmsmon.conf"):
 
     @app.route("/globalview/group/<name>")
     def group_detail(name):
+        """An accounting group: its share and fair share at each tier, and
+        its accounting users, by tab: all tiers, each tier, and the sites
+        outside the tiers' negotiators when it runs there (?tier= or
+        #acct-<tier> opens one)."""
         basedir = cfg.get("globalview", "basedir")
         totals_data = _load_json(basedir, "totals.json")
         fairshare = _load_json(basedir, "fairshare.json").get(
             "categories", {})
         accounting = _load_json(basedir, "accounting.json")
+        acct_jobs = _load_json(basedir, "accounting_users.json").get(
+            "users", {})
 
         if name not in fairshare:
             abort(404)
 
         group_totals = fairshare[name]
 
-        # Filter users belonging to this group. Use the per-group
-        # counts directly from _group_stats — earlier code summed all
-        # of a user's tasks regardless of group, lumping (e.g.) every
-        # crabtw analysis job under "other".
+        # Owners: per-group counts directly from _group_stats (summing all
+        # of a user's tasks would lump every crabtw analysis job under
+        # "other")
         workflows = totals_data.get("workflows", {})
-        users = []
+        owners = []
         for user, data in workflows.items():
             group_stats = data.get("_group_stats") or {}
             if name in group_stats:
-                users.append((user, group_stats[name]))
-        users.sort(key=lambda x: -x[1].get("CpusInUse", 0))
+                owners.append((user, group_stats[name]))
+        owners.sort(key=lambda x: -x[1].get("CpusInUse", 0))
 
         # Per-tier core usage for THIS group. CMS uses SLOT_WEIGHT=Cpus,
-        # so WeightedResourcesUsed is in cores; ResourcesUsed counts
-        # slots (smaller — multi-core slots collapse). EffectiveQuota
-        # is in cores too (SLOT_WEIGHT applied), so we compare like to
-        # like by summing WeightedResourcesUsed.
+        # so WeightedResourcesUsed and EffectiveQuota are both in cores.
         acct_groups = accounting.get("groups", {})
         acct_users = accounting.get("users", {})
-        tier_order = ["CERN", "T1", "US_T2", "nonUS_T2_T3"]
         tier_rows = []
         sum_used = sum_total = 0
-        for tier in tier_order:
+        for tier in GROUP_TIERS:
             tier_groups = acct_groups.get(tier, {})
             used = sum(int(u.get("WeightedResourcesUsed", 0))
                        for u in acct_users.get(tier, [])
@@ -500,18 +652,14 @@ def create_app(config_path="/etc/gwmsmon.conf"):
             tier_total = sum(g.get("EffectiveQuota", 0)
                              for g in tier_groups.values())
             pct = (used / tier_total * 100) if tier_total else 0
-            # Expected share under pure byquota at this tier:
-            # group's ConfigQuota / sum of demanding groups' ConfigQuotas.
-            # Only defined if THIS group is demanding at this tier.
+            # Fair share under pure byquota at this tier: the group's
+            # ConfigQuota over the sum of the demanding groups' (Requested
+            # above EffectiveQuota). Only defined if THIS group is one.
             this_g = tier_groups.get(name, {})
-            this_is_demanding = (
-                this_g.get("Requested", 0)
-                > this_g.get("EffectiveQuota", 0))
             sum_demanding_cq = sum(
                 gi.get("ConfigQuota", 0)
-                for gi in tier_groups.values()
-                if gi.get("Requested", 0) > gi.get("EffectiveQuota", 0))
-            if this_is_demanding and sum_demanding_cq > 0:
+                for gi in tier_groups.values() if _wants_more(gi))
+            if this_g and _wants_more(this_g) and sum_demanding_cq > 0:
                 expected_pct = (this_g.get("ConfigQuota", 0)
                                 / sum_demanding_cq) * 100
                 fulfillment = (pct / expected_pct
@@ -526,15 +674,57 @@ def create_app(config_path="/etc/gwmsmon.conf"):
                 "pct": pct,
                 "expected_pct": expected_pct,
                 "fulfillment": fulfillment,
+                "reason": _share_reason(tier_groups, name),
             })
             sum_used += used
             sum_total += int(round(tier_total))
-        # Bottom "Total" row aggregating across tiers
-        tier_total_row = {
-            "used": sum_used,
-            "tier_total": sum_total,
-            "pct": (sum_used / sum_total * 100) if sum_total else 0,
-        }
+
+        cycles = accounting.get("cycles", {})
+        people = _group_accounting_users(name, acct_users, acct_jobs,
+                                         _share_limited(cycles))
+        allocation = _group_allocation(name, acct_users)
+        outside = {}
+        for p in people:
+            for site, cores in p["outside"].items():
+                outside[site] = outside.get(site, 0) + cores
+        outside_used = sum(outside.values())
+
+        tabs = ["all"] + GROUP_TIERS + (["outside"] if outside_used else [])
+        tab = request.args.get("tier", "all")
+        if tab not in tabs:
+            tab = "all"
+
+        # Each tier's accounting users: a negotiator record there or idle
+        # jobs that may run there
+        tier_people = {}
+        for tier in GROUP_TIERS:
+            rows = tier_people[tier] = []
+            for p in people:
+                rec = p["tiers"].get(tier)
+                pending_here = p["idle_tiers"].get(tier, 0)
+                if not rec and not pending_here:
+                    continue
+                rows.append({
+                    "user": p["user"],
+                    "used": rec["used"] if rec else 0,
+                    "pending": pending_here,
+                    "status": TIER_STATUS[p["status"][tier]].format(tier=tier),
+                    "stopped": p["stopped"][tier],
+                    "priority": rec["priority"] if rec else None,
+                })
+            rows.sort(key=lambda r: (-r["used"], r["user"]))
+        # each tier's negotiator's last cycle, and how many it stopped
+        last_cycle = {}
+        for tier in GROUP_TIERS:
+            cs = cycles.get(tier, {}).get("cycles", [])
+            if cs:
+                labels = {x.split("@", 1)[0] for x in cs[0]["share_limited"]}
+                last_cycle[tier] = {
+                    "time": cs[0]["time"], "matches": cs[0]["matches"],
+                    "count": len(cs),
+                    "stopped": len(labels),
+                    "stopped_here": sum(p["label"] in labels for p in people),
+                }
 
         summary = _load_json(basedir, "summary.json")
         updated = summary.get("updated", 0)
@@ -545,9 +735,22 @@ def create_app(config_path="/etc/gwmsmon.conf"):
             view_cfg=VIEWS["globalview"],
             group_name=name,
             group_totals=group_totals,
-            users=users,
+            tiers=GROUP_TIERS,
+            tabs=tabs,
+            tab=tab,
             tier_rows=tier_rows,
-            tier_total_row=tier_total_row,
+            tier_total_row={
+                "used": sum_used,
+                "tier_total": sum_total,
+                "pct": (sum_used / sum_total * 100) if sum_total else 0,
+            },
+            people=people,
+            tier_people=tier_people,
+            allocation=allocation,
+            last_cycle=last_cycle,
+            outside=sorted(outside.items(), key=lambda x: -x[1]),
+            outside_used=outside_used,
+            owners=owners,
             updated=updated,
             freshness=_freshness(updated),
             updated_ts=updated,
@@ -1001,7 +1204,7 @@ def create_app(config_path="/etc/gwmsmon.conf"):
 
         site_info = req_prio = None
         if view == "prodview":
-            site_info = _tool(tools.site, name)
+            site_info = _tool(tools.site_tool, name, include="free_cores")
             if site_info and site_info.get("running_cores_by_priority"):
                 site_info["blocks_of"] = {
                     p: _prio_block(int(p)) for p in
@@ -1014,6 +1217,7 @@ def create_app(config_path="/etc/gwmsmon.conf"):
 
         return render_template(
             "site.html",
+            factory_names=tools.factories(prod_tools)[4:],
             view=view,
             view_cfg=VIEWS[view],
             name=name,
@@ -1368,6 +1572,37 @@ def create_app(config_path="/etc/gwmsmon.conf"):
             updated_ts=updated,
         )
 
+    # --- Production lists (spec section 6) ---
+
+    @app.route("/prodview/campaigns")
+    def campaigns():
+        data = _tool(tools.list_tool, "campaigns",
+                     days=request.args.get("days", default=30, type=int),
+                     limit=500)
+        return _list_page("campaigns.html", data)
+
+    @app.route("/prodview/releases")
+    def releases():
+        data = _tool(tools.list_tool, "releases", limit=500)
+        return _list_page("releases.html", data)
+
+    @app.route("/prodview/finished")
+    def finished():
+        days = max(1, min(request.args.get("days", default=7, type=int),
+                          1830))
+        data = _tool(tools.finished_requests,
+                     campaign=request.args.get("campaign", ""), days=days,
+                     limit=1000)
+        return _list_page("finished.html", data, days=days)
+
+    def _list_page(template, data, **extra):
+        summary = _load_json(cfg.get("prodview", "basedir"), "summary.json")
+        updated = summary.get("updated", 0)
+        return render_template(
+            template, view="prodview", view_cfg=VIEWS["prodview"],
+            data=data, updated=updated, freshness=_freshness(updated),
+            updated_ts=updated, **extra)
+
     # --- Timeseries JSON endpoint ---
 
     @app.route("/<view>/tsdata/<path:entity>")
@@ -1499,7 +1734,7 @@ def create_app(config_path="/etc/gwmsmon.conf"):
     return app
 
 
-def _poolview_overview(cfg):
+def _poolview_overview(cfg, load_info=None):
     basedir = cfg.get("poolview", "basedir")
     summary = _load_json(basedir, "summary.json")
     updated = summary.get("updated", 0)
@@ -1523,6 +1758,7 @@ def _poolview_overview(cfg):
         totals=summary.get("totals", {}),
         schedds=sorted_schedds,
         user_summary=sorted_users,
+        load_info=load_info,
         updated=updated,
         freshness=_freshness(updated),
         updated_ts=updated,

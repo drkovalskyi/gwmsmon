@@ -317,12 +317,16 @@ details.section:not([open]) > summary h2::before {
   color: var(--text-th);
   cursor: pointer;
   user-select: none;
-  white-space: nowrap;
+  /* long names wrap rather than widen their column; the bottom line of
+     every header on one level */
+  white-space: normal;
+  vertical-align: bottom;
 }
 
 .data-table th:hover { background: var(--bg-th-hover); }
-.data-table th.sort-asc::after { content: " \25b2"; font-size: 10px; }
-.data-table th.sort-desc::after { content: " \25bc"; font-size: 10px; }
+/* the arrow stays with the last word */
+.data-table th.sort-asc::after { content: "\00a0\25b2"; font-size: 10px; }
+.data-table th.sort-desc::after { content: "\00a0\25bc"; font-size: 10px; }
 
 .data-table td {
   padding: 6px 12px;

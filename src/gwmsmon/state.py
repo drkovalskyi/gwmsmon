@@ -50,6 +50,11 @@ PRUNE_INACTIVE_DAYS = 30
 TS_FLUSH_PROGRESS_EVERY = 1000  # files between flush_timeseries progress calls
 EXIT_CODE_WINDOW = 7 * 86400       # retain 7 days of buckets
 EXIT_CODE_BUCKET = 600              # 10-minute bucket resolution
+# A production request's completions and efficiency sums, by hour, for
+# the request page's 30-day charts: buckets that leave the 7-day window
+# are added to their hour, kept this long
+COMPLETIONS_HOURLY_KEEP = 30 * 86400
+HOURLY_KEYS = ("success", "failure", "cpu", "wall_cpus", "slot_ok", "slot_all")
 FAILED_RECORDS_CAP = 5000           # failed-job records per site and request
 # How long to remember a completion counted from the queue, so its
 # history record is skipped when the job leaves the queue. Tier-0
@@ -169,6 +174,16 @@ def _histogram_payload(counts, eff):
     }
     for k in EFF_KEYS:
         out[k] = [round(eff[t][k]) if t in eff else 0 for t in timestamps]
+    return out
+
+
+def _hourly_payload(hours):
+    """A request's hours before its 10-minute buckets, as parallel
+    arrays like _histogram_payload's."""
+    ts = sorted(hours)
+    out = {"bucket_size": 3600, "timestamps": ts}
+    for i, k in enumerate(HOURLY_KEYS):
+        out[k] = [round(hours[t][i]) for t in ts]
     return out
 
 
@@ -781,6 +796,9 @@ class State:
         self.efficiency = {}         # {view: {wf: {ts: {cpu, wall_cpus, slot_ok, slot_all}}}}
         self.efficiency_by_site = {} # {view: {wf: {site: {ts: {cpu, wall_cpus, slot_ok, slot_all}}}}}
         self.efficiency_lifetime = {} # {wf: {cpu, wall_cpus, slot_ok, slot_all}}
+        # prodview: {request: {hour_ts: [HOURLY_KEYS values]}}, the hours
+        # before the 7-day buckets (COMPLETIONS_HOURLY_KEEP)
+        self.completions_hourly = {}
         self.history_watermarks = {} # {schedd_name: timestamp}
         # Memory over a request's life (spec M4), kept in health.json:
         # {request: {subtask: {asked_mb: {...}}}}. memory_peak: the
@@ -1898,9 +1916,41 @@ class State:
             for code in dead_codes:
                 del codes[code]
 
+    def _roll_hourly(self, cutoff, now):
+        """Add production buckets older than cutoff to their request's
+        hours, before they are pruned; drop hours older than
+        COMPLETIONS_HOURLY_KEEP. Each bucket is pruned once, so counted
+        once."""
+        hourly = self.completions_hourly
+        for wf, buckets in self.exit_codes.get("prodview", {}).items():
+            for ts, codes in buckets.items():
+                if ts >= cutoff:
+                    continue
+                row = hourly.setdefault(wf, {}).setdefault(
+                    ts // 3600 * 3600, [0] * len(HOURLY_KEYS))
+                for code, n in codes.items():
+                    row[0 if code == "0" else 1] += n
+        for wf, buckets in self.efficiency.get("prodview", {}).items():
+            for ts, b in buckets.items():
+                if ts >= cutoff:
+                    continue
+                row = hourly.setdefault(wf, {}).setdefault(
+                    ts // 3600 * 3600, [0] * len(HOURLY_KEYS))
+                for i, k in enumerate(HOURLY_KEYS[2:], 2):
+                    row[i] += b.get(k, 0)
+        oldest = now - COMPLETIONS_HOURLY_KEEP
+        for wf in list(hourly):
+            hours = hourly[wf]
+            for h in [h for h in hours if h < oldest]:
+                del hours[h]
+            if not hours:
+                del hourly[wf]
+
     def _prune_exit_code_window(self):
         """Remove exit code buckets older than the rolling window."""
-        cutoff = int(time.time()) // EXIT_CODE_BUCKET * EXIT_CODE_BUCKET - EXIT_CODE_WINDOW
+        now = int(time.time())
+        cutoff = now // EXIT_CODE_BUCKET * EXIT_CODE_BUCKET - EXIT_CODE_WINDOW
+        self._roll_hourly(cutoff, now)
         for view, workflows in self.exit_codes.items():
             dead_wfs = []
             for wf, buckets in workflows.items():
@@ -2579,6 +2629,10 @@ class State:
                         else:
                             wf_hist[ts]["failure"] += cnt
                 payload = _histogram_payload(wf_hist, wf_eff_buckets)
+                hours = (self.completions_hourly.get(wf)
+                         if view == "prodview" else None)
+                if hours:
+                    payload["hourly"] = _hourly_payload(hours)
                 payload["updated"] = self.updated
                 _atomic_json(
                     os.path.join(wf_dir, "completion_histogram.json"),
@@ -3032,6 +3086,7 @@ class State:
             "efficiency": self.efficiency,
             "efficiency_by_site": self.efficiency_by_site,
             "efficiency_lifetime": self.efficiency_lifetime,
+            "completions_hourly": self.completions_hourly,
             # 2: "first" only on entries that started with it
             "efficiency_lifetime_version": 2,
         })
@@ -3079,6 +3134,9 @@ class State:
                 if data.get("efficiency_lifetime_version", 1) < 2:
                     for lt in self.efficiency_lifetime.values():
                         lt.pop("first", None)
+                # before the prune, which adds the buckets that aged
+                # while the collector was down
+                self.completions_hourly = data.get("completions_hourly", {})
                 self._prune_exit_code_window()
                 self._prune_exit_detail_window()
             elif os.path.exists(legacy):

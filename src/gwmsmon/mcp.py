@@ -3662,7 +3662,9 @@ def gwmsmon_tool(files, base):
         "long_history": "production pool, sites, schedds, priority blocks "
                         "and campaigns: 5-minute rows for 30 days, hourly "
                         "for 5 years (since 2026-12-05)",
-        "finished_jobs": "7 days of exit codes and efficiency",
+        "finished_jobs": "7 days of exit codes and efficiency; production "
+                         "requests' completions and efficiency by hour for "
+                         "30 days",
         "why_idle": "every 30 minutes, requests at or above 85000",
         "finished_requests": "since 2026-12-05"}
     notes.append(

@@ -491,7 +491,9 @@ ul.section-note li { margin: 4px 0; }
 .req-section-head h2 { margin: 0; }
 .req-section-head .window-bar, .req-section-head .table-filter { margin: 0; }
 .req-change { font-size: 14px; margin: 0 0 8px; }
-.req-chart { width: 100%; max-width: none; }
+.req-chart-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.req-chart-row > .chart { width: auto; max-width: none; }
+@media (max-width: 1000px) { .req-chart-row { grid-template-columns: minmax(0, 1fr); } }
 .req-facts-list { margin: 8px 0 12px; padding-left: 18px; max-width: 1100px; }
 .req-facts-list li { margin: 4px 0; font-size: 13px; }
 .req-fold { margin: 8px 0 0; border: 1px solid var(--border); border-radius: 4px; padding: 6px 12px; }
@@ -500,7 +502,7 @@ ul.section-note li { margin: 4px 0; }
 .req-folded .req-fold + .req-fold { margin-top: 8px; }
 .req-two { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 20px; align-items: start; }
 @media (max-width: 1000px) { .req-two { grid-template-columns: minmax(0, 1fr); } }
-.req-charts { display: flex; flex-wrap: wrap; gap: 12px; }
 .req-h3 { font-size: 13px; color: var(--text-th); margin: 12px 0 6px; }
+.req-h3-top { margin-top: 0; }
 .req-scroll-short { max-height: 320px; }
 th.req-kv { text-align: left; white-space: nowrap; color: var(--text-th); font-weight: 600; width: 1%; }

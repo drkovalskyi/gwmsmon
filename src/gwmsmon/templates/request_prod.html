@@ -13,6 +13,7 @@
 {% set jh = wi.get('jobs_health') or {} %}
 {% set wins = exit_codes.get('windows', {}) if exit_codes else {} %}
 {% set eff = exit_codes.get('efficiency', {}) if exit_codes else {} %}
+{% set any_completions = wins.get('3h', {}).get('total', 0) or wins.get('24h', {}).get('total', 0) or wins.get('7d', {}).get('total', 0) %}
 {% set steps = (metadata.get('CMS_CampaignName') or '').split(',') if metadata.get('CMS_CampaignName') else [] %}
 
 <div class="req-head">
@@ -40,7 +41,7 @@
 
 <section class="req-section" id="history">
   <div class="req-section-head">
-    <h2>Running and idle cores</h2>
+    <h2>Over time</h2>
     <div class="window-bar">
       {% for key, label in [('daily', '24 h'), ('weekly', '7 d'), ('monthly', '30 d')] %}
       <a class="window-opt {% if chart_range == key %}window-opt-active{% endif %}" href="?range={{ key }}#history">{{ label }}</a>
@@ -56,7 +57,14 @@
     {%- endif %}; idle cores {{ i.now|fmt }} now, between {{ i.least|fmt }} and {{ i.most|fmt }} over the last 24 hours (main jobs).
   </p>
   {% endif %}
-  <div class="chart req-chart" data-wide="1" data-src="/prodview/tsdata/request/{{ name }}" data-interval="{{ chart_range }}"></div>
+  {# three charts of one size, all over the chosen period #}
+  <div class="req-chart-row">
+    <div class="chart" data-wide="1" data-src="/prodview/tsdata/request/{{ name }}" data-interval="{{ chart_range }}"></div>
+    {% if any_completions or wf_info %}
+    <div class="chart" data-wide="1" data-src="/prodview/json/{{ name }}/completion_histogram.json" data-chart-type="histogram" data-interval="{{ chart_range }}"></div>
+    <div class="chart" data-wide="1" data-src="/prodview/json/{{ name }}/completion_histogram.json" data-chart-type="efficiency" data-interval="{{ chart_range }}"></div>
+    {% endif %}
+  </div>
 </section>
 
 {% if wi %}
@@ -107,7 +115,6 @@
 </section>
 {% endif %}
 
-{% set any_completions = wins.get('3h', {}).get('total', 0) or wins.get('24h', {}).get('total', 0) or wins.get('7d', {}).get('total', 0) %}
 {% if any_completions or wf_info %}
 <section class="req-section" id="finished">
   <h2>How its jobs finish</h2>
@@ -116,7 +123,7 @@
     <div class="req-col">
       {% if not any_completions %}<p class="section-note">No job of it finished in the last 7 days.</p>{% else %}
       <table class="data-table compact req-table">
-        <thead><tr><th>Period</th><th data-sort="num">Jobs finished</th><th data-sort="num">Failed</th><th data-sort="num">Failure rate</th><th data-sort="num" title="CPU time over wall time times cores">CPU efficiency</th><th data-sort="num" title="The share of slot time spent in jobs that succeeded">Time in successful jobs</th></tr></thead>
+        <thead><tr><th>Period</th><th data-sort="num">Jobs finished</th><th data-sort="num">Failed</th><th data-sort="num">Failure rate</th><th data-sort="num" title="CPU time over wall time times cores">CPU efficiency</th><th data-sort="num" title="Processing efficiency: the share of slot time spent in jobs that succeeded">Processing efficiency</th></tr></thead>
         <tbody>
         {% for wlabel, plabel in [('3h', 'Last 3 hours'), ('24h', 'Last 24 hours'), ('7d', 'Last 7 days')] %}
         {% set w = wins.get(wlabel, {}) %}{% set we = eff.get(wlabel, {}) %}
@@ -131,9 +138,12 @@
         {% if lt_eff %}<tr class="muted"><td title="Since gwmsmon counted its first completion{% if lt_eff.since %} ({{ lt_eff.since|utc }}){% endif %}, not its whole life">Since tracked</td><td></td><td></td><td></td><td>{{ (lt_eff.running_eff * 100)|round(1) }}%</td><td>{{ (lt_eff.processing_eff * 100)|round(1) }}%</td></tr>{% endif %}
         </tbody>
       </table>
+      {% endif %}
+    </div>
+    <div class="req-col">
       {% set codes_7d = wins.get('7d', {}).get('annotated', [])|rejectattr('code', 'equalto', '0')|list %}
       {% if codes_7d %}
-      <h3 class="req-h3">Failures by exit code, last 7 days</h3>
+      <h3 class="req-h3 req-h3-top">Failures by exit code, last 7 days</h3>
       <div class="table-scroll req-scroll-short">
       <table class="data-table compact sortable" data-sort-default="1:desc">
         <thead><tr><th data-sort="num">Exit code</th><th data-sort="num">Jobs</th><th>Meaning</th></tr></thead>
@@ -145,11 +155,6 @@
       </table>
       </div>
       {% endif %}
-      {% endif %}
-    </div>
-    <div class="req-col req-charts">
-      <div class="chart" data-src="/prodview/json/{{ name }}/completion_histogram.json" data-chart-type="histogram"></div>
-      <div class="chart" data-src="/prodview/json/{{ name }}/completion_histogram.json" data-chart-type="efficiency"></div>
     </div>
   </div>
 </section>
@@ -159,43 +164,29 @@
 <section class="req-section" id="sites">
   <div class="req-section-head">
     <h2>Sites ({{ sites|length }})</h2>
-    <input type="text" class="table-filter" placeholder="Find a site" data-table="req-sites-now" aria-label="Find a site">
+    <input type="text" class="table-filter" placeholder="Find a site" data-table="req-sites" aria-label="Find a site">
   </div>
-  <div class="tab-bar">
-    <button class="tab-btn active" data-tab="tab-sites-now">Running and waiting now</button>
-    <button class="tab-btn" data-tab="tab-sites-done">How jobs finished there</button>
+  {# one table: what runs and waits there now, then how its jobs finished there #}
+  <div class="table-scroll">
+  <table class="data-table sortable req-table" id="req-sites" data-sort-default="2:desc">
+    <thead><tr><th>Site</th><th data-sort="num">Running jobs</th><th data-sort="num">Running cores</th><th data-sort="num" title="Idle jobs whose site list includes this site">Idle jobs that may run here</th><th data-sort="num" title="Idle jobs that may run only here">Only here</th>
+      <th data-sort="num">Finished, 3 hours</th><th data-sort="num">Failed, 3 hours</th><th data-sort="num">Finished, 7 days</th><th data-sort="num">Failed, 7 days</th><th data-sort="num">Failure rate, 7 days</th><th data-sort="num" title="CPU time over wall time times cores">CPU efficiency, 7 days</th><th data-sort="num" title="Processing efficiency: the share of slot time spent in jobs that succeeded">Processing efficiency, 7 days</th></tr></thead>
+    <tbody>
+    {% for sname, data in sites %}
+    {% set s3 = site_exit_codes.get(sname, {}).get('3h', {}) %}{% set s7 = site_exit_codes.get(sname, {}).get('7d', {}) %}
+    <tr><td><a href="/prodview/site/{{ sname }}">{{ sname }}</a></td><td>{{ data.get('Running', 0)|fmt }}</td><td>{{ data.get('CpusInUse', 0)|fmt }}</td><td>{{ data.get('MatchingIdle', 0)|fmt }}</td><td>{{ data.get('UniquePressure', 0)|fmt }}</td>
+      <td>{{ s3.get('total', 0)|fmt }}</td>
+      <td>{% if s3.get('failures', 0) %}<a href="/prodview/failed?request={{ name }}&site={{ sname }}">{{ s3.failures|fmt }}</a>{% else %}0{% endif %}</td>
+      <td>{{ s7.get('total', 0)|fmt }}</td>
+      <td>{% if s7.get('failures', 0) %}<a href="/prodview/failed?request={{ name }}&site={{ sname }}">{{ s7.failures|fmt }}</a>{% else %}0{% endif %}</td>
+      <td class="{% if s7.get('failure_rate', 0) > 0.05 %}warn{% endif %}">{% if s7.get('total', 0) %}{{ (s7.failure_rate * 100)|round(1) }}%{% endif %}</td>
+      <td>{% if s7.get('total', 0) %}{{ (s7.get('running_eff', 0) * 100)|round(1) }}%{% endif %}</td>
+      <td>{% if s7.get('total', 0) %}{{ (s7.get('processing_eff', 0) * 100)|round(1) }}%{% endif %}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
   </div>
-  <div class="tab-pane active" id="tab-sites-now">
-    <div class="table-scroll">
-    <table class="data-table sortable req-table" id="req-sites-now" data-sort-default="2:desc">
-      <thead><tr><th>Site</th><th data-sort="num">Running jobs</th><th data-sort="num">Running cores</th><th data-sort="num" title="Idle jobs whose site list includes this site">Idle jobs that may run here</th><th data-sort="num" title="Idle jobs that may run only here">Only here</th></tr></thead>
-      <tbody>
-      {% for sname, data in sites %}
-      <tr><td><a href="/prodview/site/{{ sname }}">{{ sname }}</a></td><td>{{ data.get('Running', 0)|fmt }}</td><td>{{ data.get('CpusInUse', 0)|fmt }}</td><td>{{ data.get('MatchingIdle', 0)|fmt }}</td><td>{{ data.get('UniquePressure', 0)|fmt }}</td></tr>
-      {% endfor %}
-      </tbody>
-    </table>
-    </div>
-    <p class="section-note">Counts include its special jobs (merge, cleanup, log collection).</p>
-  </div>
-  <div class="tab-pane" id="tab-sites-done">
-    <div class="table-scroll">
-    <table class="data-table sortable req-table" data-sort-default="3:desc">
-      <thead><tr><th>Site</th><th data-sort="num">Finished, 3 hours</th><th data-sort="num">Failed, 3 hours</th><th data-sort="num">Finished, 7 days</th><th data-sort="num">Failed, 7 days</th><th data-sort="num">Failure rate, 7 days</th><th data-sort="num">CPU efficiency, 7 days</th></tr></thead>
-      <tbody>
-      {% for sname, data in sites %}
-      {% set s3 = site_exit_codes.get(sname, {}).get('3h', {}) %}{% set s7 = site_exit_codes.get(sname, {}).get('7d', {}) %}
-      <tr><td><a href="/prodview/site/{{ sname }}">{{ sname }}</a></td><td>{{ s3.get('total', 0)|fmt }}</td>
-        <td>{% if s3.get('failures', 0) %}<a href="/prodview/failed?request={{ name }}&site={{ sname }}">{{ s3.failures|fmt }}</a>{% else %}0{% endif %}</td>
-        <td>{{ s7.get('total', 0)|fmt }}</td>
-        <td>{% if s7.get('failures', 0) %}<a href="/prodview/failed?request={{ name }}&site={{ sname }}">{{ s7.failures|fmt }}</a>{% else %}0{% endif %}</td>
-        <td class="{% if s7.get('failure_rate', 0) > 0.05 %}warn{% endif %}">{% if s7.get('total', 0) %}{{ (s7.failure_rate * 100)|round(1) }}%{% endif %}</td>
-        <td>{% if s7.get('total', 0) %}{{ (s7.get('running_eff', 0) * 100)|round(1) }}%{% endif %}</td></tr>
-      {% endfor %}
-      </tbody>
-    </table>
-    </div>
-  </div>
+  <p class="section-note">Counts include its special jobs (merge, cleanup, log collection).</p>
 </section>
 {% endif %}
 

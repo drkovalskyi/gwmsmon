@@ -1216,38 +1216,66 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
   var SUCCESS_COLOR = isDark ? '#5794F2' : '#3274D9';
   var FAILURE_COLOR = isDark ? '#FF9830' : '#E55400';
 
+  // A completion chart's period: data-interval (daily, weekly, monthly,
+  // as on the request page), else 7 days. Completions are counted per
+  // bin; efficiency per effBin, with a trailing window of roll bins.
+  // 30 days add a request's hours before its 10-minute buckets
+  // (data.hourly, kept 30 days for production requests).
+  var COMP_RANGES = {
+    daily: { span: 86400, bin: 600, effBin: 3600, roll: 6, title: '24 Hours' },
+    weekly: { span: 7 * 86400, bin: 3600, effBin: 3600, roll: 6, title: '7 Days' },
+    monthly: { span: 30 * 86400, bin: 21600, effBin: 21600, roll: 4, title: '30 Days' },
+  };
+  var COMP_KEYS = ['success', 'failure', 'cpu', 'wall_cpus', 'slot_ok', 'slot_all'];
+
+  function compRange(el) {
+    return COMP_RANGES[el.dataset.interval] || COMP_RANGES.weekly;
+  }
+
+  // Sums of the buckets in bins of `bin` seconds over `span` seconds up
+  // to the last update; bins with no completion are zeros.
+  function completionBins(data, span, bin) {
+    var ts = data.timestamps;
+    var end = data.updated || ts[ts.length - 1];
+    var xMax = Math.floor(end / bin) * bin + bin;
+    var xMin = xMax - span;
+    var n = Math.round(span / bin);
+    var out = { xMin: xMin, xMax: xMax, times: new Float64Array(n) };
+    COMP_KEYS.forEach(function(key) { out[key] = new Float64Array(n); });
+    for (var k = 0; k < n; k++) out.times[k] = xMin + k * bin;
+    [data.hourly, data].forEach(function(src) {
+      if (!src || !src.timestamps) return;
+      for (var i = 0; i < src.timestamps.length; i++) {
+        var j = Math.floor((src.timestamps[i] - xMin) / bin);
+        if (j < 0 || j >= n) continue;
+        COMP_KEYS.forEach(function(key) {
+          if (src[key]) out[key][j] += src[key][i] || 0;
+        });
+      }
+    });
+    return out;
+  }
+
   function renderHistogramChart(el, data) {
     var loader = el.querySelector('.chart-loading');
     if (loader) loader.remove();
+    var r = compRange(el);
 
     var label = document.createElement('div');
     label.style.cssText = 'text-align:center;font-size:11px;font-weight:600;color:' + AXIS_LABEL_STROKE + ';padding:2px 0 0';
-    label.textContent = 'Completions (7 Days)';
+    label.textContent = 'Completions (' + r.title + ')';
     el.appendChild(label);
 
     var ts = data.timestamps;
-    var success = data.success;
-    var failure = data.failure;
     if (!ts || !ts.length) { el.style.display = 'none'; return; }
 
-    // Aggregate 10-min buckets into 1-hour buckets
-    var hourBucket = 3600;
-    var hourMap = {};
-    for (var i = 0; i < ts.length; i++) {
-      var hk = Math.floor(ts[i] / hourBucket) * hourBucket;
-      if (!hourMap[hk]) hourMap[hk] = {s: 0, f: 0};
-      hourMap[hk].s += success[i] || 0;
-      hourMap[hk].f += failure[i] || 0;
-    }
-    var hourKeys = Object.keys(hourMap).map(Number).sort(function(a,b){return a-b;});
-
-    var timestamps = new Float64Array(hourKeys);
-    var totalArr = new Float64Array(hourKeys.length);
-    var failArr = new Float64Array(hourKeys.length);
-    for (var i = 0; i < hourKeys.length; i++) {
-      var h = hourMap[hourKeys[i]];
-      totalArr[i] = h.s + h.f;
-      failArr[i] = h.f;
+    var b = completionBins(data, r.span, r.bin);
+    var timestamps = b.times;
+    var totalArr = new Float64Array(timestamps.length);
+    var failArr = new Float64Array(timestamps.length);
+    for (var i = 0; i < timestamps.length; i++) {
+      totalArr[i] = b.success[i] + b.failure[i];
+      failArr[i] = b.failure[i];
     }
 
     // EMA smoothing
@@ -1256,10 +1284,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     var failEma = emaSmooth(failArr, HIST_EMA);
 
     var yMax = alignedCpusMax(arrMax(totalArr));
-
-    // Fixed 7-day x-range
-    var xMax = ts[ts.length - 1] + hourBucket;
-    var xMin = xMax - 7 * 86400;
+    var xMin = b.xMin, xMax = b.xMax;
 
     var opts = {
       height: HISTOGRAM_H,
@@ -1303,14 +1328,14 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     CPUEff: isDark ? '#64B5F6' : '#1976D2',
     ProcEff: isDark ? '#81C784' : '#388E3C',
   };
-  var EFF_LABELS = { CPUEff: 'CPU Eff', ProcEff: 'Proc Eff' };
+  var EFF_LABELS = { CPUEff: 'CPU efficiency', ProcEff: 'Processing efficiency' };
+  var EFF_SHORT = { CPUEff: 'CPU', ProcEff: 'Processing' };   // chart titles
   // An hourly bin with fewer completions than EFF_MIN_JOBS, or a
   // trailing window with fewer than EFF_MIN_JOBS_ROLL, is left as a gap.
   // At 10 per window an almost idle site (1-2 running jobs, a handful of
   // completions an hour) drew the 6h line in short flickering pieces.
   var EFF_MIN_JOBS = 10;
   var EFF_MIN_JOBS_ROLL = 30;
-  var EFF_ROLL_H = 6;
 
   function fmtPct(v) { return v == null ? '–' : v.toFixed(1) + '%'; }
 
@@ -1319,7 +1344,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     label.style.cssText = 'text-align:center;font-size:11px;font-weight:600;color:' + AXIS_LABEL_STROKE + ';padding:2px 0 0';
     var html = title;
     keys.forEach(function(k) {
-      html += ' &nbsp;<span style="color:' + EFF_COLORS[k] + '">●</span> ' + EFF_LABELS[k];
+      html += ' &nbsp;<span style="color:' + EFF_COLORS[k] + '">●</span> ' + EFF_SHORT[k];
     });
     label.innerHTML = html;
     el.appendChild(label);
@@ -1380,7 +1405,7 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
 
   // Efficiency over time from completion-histogram buckets (completion
   // time attribution): CPU Eff = Σcpu/Σwall_cpus, Proc Eff =
-  // Σslot_ok/Σslot_all. Faint: hourly bins; bold: trailing EFF_ROLL_H
+  // Σslot_ok/Σslot_all. Faint: one bin; bold: the trailing window
   // hours. Both are ratios of sums, so they are job-weighted like the
   // headline numbers.
   function renderEfficiencyChart(el, data) {
@@ -1388,24 +1413,17 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     if (loader) loader.remove();
     var ts = data.timestamps;
     if (!ts || !ts.length || !data.wall_cpus) { el.style.display = 'none'; return; }
+    var r = compRange(el);
 
-    effLabel(el, 'Efficiency (7 Days)', ['CPUEff', 'ProcEff']);
+    effLabel(el, 'Efficiency (' + r.title + ')', ['CPUEff', 'ProcEff']);
 
-    var H = 3600;
-    var xMax = Math.floor(ts[ts.length - 1] / H) * H + H;
-    var xMin = xMax - 7 * 86400;
-    var n = (xMax - xMin) / H;
-    var jobs = new Float64Array(n), cpu = new Float64Array(n), wall = new Float64Array(n);
-    var ok = new Float64Array(n), all = new Float64Array(n);
-    for (var i = 0; i < ts.length; i++) {
-      var k = Math.floor((ts[i] - xMin) / H);
-      if (k < 0 || k >= n) continue;
-      jobs[k] += (data.success[i] || 0) + (data.failure[i] || 0);
-      cpu[k] += data.cpu[i] || 0;
-      wall[k] += data.wall_cpus[i] || 0;
-      ok[k] += data.slot_ok[i] || 0;
-      all[k] += data.slot_all[i] || 0;
-    }
+    var b = completionBins(data, r.span, r.effBin);
+    var n = b.times.length, roll = r.roll;
+    var xMin = b.xMin, xMax = b.xMax;
+    var rollH = roll * r.effBin / 3600, binH = r.effBin / 3600;
+    var jobs = new Float64Array(n), cpu = b.cpu, wall = b.wall_cpus;
+    var ok = b.slot_ok, all = b.slot_all;
+    for (var i = 0; i < n; i++) jobs[i] = b.success[i] + b.failure[i];
 
     function ratio(num, den, nj, minJobs) {
       return (nj >= minJobs && den > 0) ? 100 * num / den : null;
@@ -1414,11 +1432,11 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
     var sj = 0, sc = 0, sw = 0, so = 0, sa = 0;
     for (var k = 0; k < n; k++) {
       sj += jobs[k]; sc += cpu[k]; sw += wall[k]; so += ok[k]; sa += all[k];
-      if (k >= EFF_ROLL_H) {
-        var d = k - EFF_ROLL_H;
+      if (k >= roll) {
+        var d = k - roll;
         sj -= jobs[d]; sc -= cpu[d]; sw -= wall[d]; so -= ok[d]; sa -= all[d];
       }
-      times.push(xMin + k * H);
+      times.push(b.times[k]);
       cpuRaw.push(ratio(cpu[k], wall[k], jobs[k], EFF_MIN_JOBS));
       procRaw.push(ratio(ok[k], all[k], jobs[k], EFF_MIN_JOBS));
       cpuRoll.push(ratio(sc, sw, sj, EFF_MIN_JOBS_ROLL));
@@ -1434,12 +1452,12 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
       padding: [10, 8, 2, LEFT_PAD],
       plugins: [effTooltipPlugin(function(i) {
         return [
-          [cC, 'CPU Eff (' + EFF_ROLL_H + 'h)', fmtPct(cpuRoll[i])],
-          [pC, 'Proc Eff (' + EFF_ROLL_H + 'h)', fmtPct(procRoll[i])],
-          [null, 'Jobs (' + EFF_ROLL_H + 'h)', fmtCount(jobsRoll[i])],
-          [cC + '80', 'CPU Eff (3h)', fmtPct(cpuRaw[i])],
-          [pC + '80', 'Proc Eff (3h)', fmtPct(procRaw[i])],
-          [null, 'Jobs (3h)', fmtCount(jobs[i])],
+          [cC, EFF_LABELS.CPUEff + ' (' + rollH + 'h)', fmtPct(cpuRoll[i])],
+          [pC, EFF_LABELS.ProcEff + ' (' + rollH + 'h)', fmtPct(procRoll[i])],
+          [null, 'Jobs (' + rollH + 'h)', fmtCount(jobsRoll[i])],
+          [cC + '80', EFF_LABELS.CPUEff + ' (' + binH + 'h)', fmtPct(cpuRaw[i])],
+          [pC + '80', EFF_LABELS.ProcEff + ' (' + binH + 'h)', fmtPct(procRaw[i])],
+          [null, 'Jobs (' + binH + 'h)', fmtCount(jobs[i])],
         ];
       })],
       scales: {
@@ -1452,10 +1470,10 @@ document.querySelectorAll('.data-table.sortable[data-sort-default]').forEach(fun
       ],
       series: [
         {},
-        { scale: 'pct', stroke: cC + '40', width: 1, label: 'CPU Eff (3h)' },
-        { scale: 'pct', stroke: pC + '40', width: 1, label: 'Proc Eff (3h)' },
-        { scale: 'pct', stroke: cC, width: 2, label: 'CPU Eff' },
-        { scale: 'pct', stroke: pC, width: 2, label: 'Proc Eff' },
+        { scale: 'pct', stroke: cC + '40', width: 1, label: EFF_LABELS.CPUEff + ' (' + binH + 'h)' },
+        { scale: 'pct', stroke: pC + '40', width: 1, label: EFF_LABELS.ProcEff + ' (' + binH + 'h)' },
+        { scale: 'pct', stroke: cC, width: 2, label: EFF_LABELS.CPUEff },
+        { scale: 'pct', stroke: pC, width: 2, label: EFF_LABELS.ProcEff },
       ],
     };
     mkPlot(opts, [times, cpuRaw, procRaw, cpuRoll, procRoll], el);

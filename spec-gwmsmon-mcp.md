@@ -150,7 +150,7 @@ Collector cycles start at least 300 s apart. The collector writes each view's fi
 | Requests | `totals.json`: running and idle jobs and cores per request and subtask. Each request's `detail.json`: its sites, memory, wall time, disk, campaign and release, and its jobs by configuration (wall time, memory, cores, sites, schedd) |
 | Series | Each request, site, schedd, priority block and accounting group: 5-minute points for 3.5 days, hourly for 30 days. Special jobs' cores apart since 2026-12-04 |
 | Sites | Running cores of main jobs by request priority and of special jobs (`site_priorities.json`); idle jobs that may run there or only there |
-| Finished jobs | `condor_history`, incrementally per schedd from a watermark: exit codes, efficiency, memory, `NumJobStarts`; 7 days of completions |
+| Finished jobs | `condor_history`, incrementally per schedd from a watermark: exit codes, efficiency, memory, `NumJobStarts`; 7 days of completions in 10-minute buckets, and each production request's completions and efficiency sums by hour for 30 days |
 | Schedds | `poolview/summary.json`: running jobs, `MaxJobsRunning`, duty cycle, transfer queues |
 | Pilots | `factoryview/totals.json`: the FNAL and CERN factories' pilots running, queued and held per entry and site |
 | Unclaimed slots | Per tier, each cycle, from `vocms4100` and `vocms0824`: cores, memory, disk, time left (M1) |

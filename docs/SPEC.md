@@ -452,6 +452,16 @@ bins, bold lines a trailing 6h ratio of sums. An hourly bin with fewer
 than 10 completions, or a 6h window with fewer than 30, is left as a
 gap. Range is 7d, which is bucket retention.
 
+On the request page the completion and efficiency charts follow the
+page's period, like the running and idle chart (`data-interval`: 24h,
+7d, 30d). Completions are counted per 10 minutes, hour or 6 hours;
+efficiency per hour (24h, 7d) or 6 hours (30d), with a trailing window
+of 6h, 6h or 24h. For 30 days a production request's
+`completion_histogram.json` also carries `hourly`: the same six arrays
+by hour for the time before its 10-minute buckets. A bucket that leaves
+the 7-day window is added to its hour (`State._roll_hourly`), kept 30
+days and saved with the exit-code state.
+
 `/prodview/sites` has Current / CPU Efficiency / Processing Efficiency
 panels with a 7d/30d range (`#CPUEff-30d` etc.). These read the site
 timeseries `CPUEff`/`ProcEff`: the trailing-1h value stored each cycle,

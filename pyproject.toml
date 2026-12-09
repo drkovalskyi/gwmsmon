@@ -31,6 +31,8 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+# tests import helpers from each other (from tests.test_mcp import ...)
+pythonpath = ["."]
 
 [tool.ruff]
 line-length = 100
